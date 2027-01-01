@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
-import { answer, continuation, handoffTitle, instructions, projectName, readDocument } from './document.js'
+import { answer, continuation, followupRule, handoffTitle, instructions, projectName, readDocument } from './document.js'
 
 import { modelAllowsAuto } from './bot/policy.js'
 export { modelAllowsAuto }
@@ -17,7 +17,7 @@ const retentionReasons = new Map([
   ['unlinked', '缺少唯一、完整的同链交接证明，保留旧会话'],
   ['absent', '前驱交接记录已不存在，不推测替代会话'],
   ['disabled', '关闭期间的交接不补删'],
-  ['unqualified', '旧会话未达到自动清理所需的 16 步及当前轮数门槛，保留旧会话'],
+  ['unqualified', '旧会话未达到自动清理所需的步数或轮数门槛，保留旧会话'],
   ['unverified', '未通过安全核验，保留旧会话'],
 ])
 const project = info => {
@@ -783,7 +783,7 @@ export class Relay {
     }
     const members = job.migration?.children.map(r => r.id).join('、')
     const text = continuation(document ? job.id : undefined, job.extend, job.reason, document?.isolated) + this.childNotice(job.moveChildren) +
-      (members ? `直接接管原分工：${members}。` : '')
+      (members ? `直接接管原分工：${members}。` : '') + (job.moveChildren ? `\n${followupRule}` : '')
     const receipt = await this.sessions.prompt(job.targetId, text, 'queue', job.targetRequest, info, () => {
       checkSource()
       this.sessions.checkGoalStopped?.(source, job.goalRef)

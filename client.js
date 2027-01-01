@@ -21,7 +21,8 @@ window.__ModuleLoader__.load({
     const busy = new Set(['requesting', 'waiting', 'creating', 'sending']);
     const startable = new Set(['idle', 'cancelled', 'completed']);
 
-    const earlyCount = steps => Number.isSafeInteger(steps) && steps >= 0 && steps <= 16;
+    const defaultSteps = 16;
+    const earlyCount = (steps, minimum = defaultSteps) => Number.isSafeInteger(steps) && steps >= 0 && steps <= minimum;
     const outdated = '插件后台版本过旧，请更新并完全重启 DSH';
     function handoffError(state) {
       const error = state?.error;
@@ -57,7 +58,14 @@ window.__ModuleLoader__.load({
       } catch { /* 存储不可用时保守地启用新身份。 */ }
     }
 
-    function observe(ctx, sessionId, publish, resume) {
+    function observe(ctx, sessionId, publish, resume, modules) {
+      let minimum = modules?.getSnapshot().minimumSteps;
+      const stopRule = modules?.subscribe(() => {
+        const next = modules.getSnapshot().minimumSteps;
+        if (minimum === next) return;
+        minimum = next;
+        if (live && state) update();
+      });
       let owner = resume?.sessionId === sessionId && resume.id && resume.owner || crypto.randomUUID();
       const retention = ctx.sessions.retainInfo(sessionId);
       let live = true;
@@ -145,7 +153,7 @@ window.__ModuleLoader__.load({
           : state?.waitingFor || source;
         const upgrade = (legacy && phase !== 'done') || (phase === 'completed' && !state.directContinue) || (supported && !hasSwitch());
         // 只用本会话状态中确认过的累计步数。未知读数不能按第 0 步处理。
-        const earlySteps = state?.autoEligible === true && earlyCount(state.steps);
+        const earlySteps = state?.autoEligible === true && earlyCount(state.steps, minimum);
         publish({
           hint, monitor, earlySteps, retryReceipt,
           projectionOnly: state?.projectionOnly === true, restricted, switched,
@@ -245,6 +253,7 @@ window.__ModuleLoader__.load({
       refresh();
       return () => {
         live = false;
+        stopRule?.();
         clearTimeout(timer);
         pending?.controller.abort();
         window.removeEventListener('focus', refresh);
@@ -554,14 +563,14 @@ window.__ModuleLoader__.load({
     function useGlow(store = windowGreen) {
       return React.useSyncExternalStore?.(store.subscribe, store.getSnapshot) ?? store.getSnapshot();
     }
-    function GlowSettings() {
+    function GlowSettings({ minimum = defaultSteps } = {}) {
       const frame = useGlow(), rows = useGlow(sidebarGreen);
       const toggle = (label, hint, checked, onChange, css) => h('label', null,
         h('span', null, label, h('small', null, hint)),
         h('input', { type: 'checkbox', role: 'switch', className: `mon-toggle ${css}`, 'aria-label': label, checked, onChange }));
       return h(React.Fragment, null,
-        toggle('显示交接绿框', '仅控制当前窗口的自动交接绿光。6.3 Astra 或 gemini-4-neon-high 累计 0–16 步时始终显示红光。', frame, windowGreen.change, 'ah-glow-toggle'),
-        toggle('显示侧栏绿框', '为累计满 17 步的 6.3 Astra 或 gemini-4-neon-high 会话显示常亮绿框。关闭不影响侧栏红框或自动交接。', rows, sidebarGreen.change, 'ah-sidebar-toggle'));
+        toggle('显示交接绿框', `仅控制当前窗口的自动交接绿光。6.3 Astra 或 gemini-4-neon-high 累计 0–${minimum} 步时始终显示红光。`, frame, windowGreen.change, 'ah-glow-toggle'),
+        toggle('显示侧栏绿框', `为累计满 ${minimum + 1} 步的 6.3 Astra 或 gemini-4-neon-high 会话显示常亮绿框。关闭不影响侧栏红框或自动交接。`, rows, sidebarGreen.change, 'ah-sidebar-toggle'));
     }
 
     // 所有循环动画共享文档时间原点。隐藏时不用绘制或跑定时器，重挂时首帧直接追上当前相位。
@@ -2653,7 +2662,7 @@ window.__ModuleLoader__.load({
       ]],
       ['本地会话历史', [
         ['manualDelete', '侧栏手动删除', '点垃圾桶或「删除会话」，确认后永久删除。运行中的会话不能删。'],
-        ['autoCleanup', '自动删除旧会话', '保留当前和前一个会话。只永久删除同链中已核验、累计至少 16 步且达到轮数要求的更早主会话。「1 轮算合格」开启时至少 1 轮，关闭时至少 2 轮。未达标或统计不明会保留。与手动删除独立。'],
+        ['autoCleanup', '自动删除旧会话', '保留当前和前一个会话。只永久删除同链中已核验、达到当前步数红线和轮数要求的更早主会话。「1 轮算合格」开启时至少 1 轮，关闭时至少 2 轮。未达标或统计不明会保留。与手动删除独立。'],
       ]],
       ['Lite 轻量功能', [
         ['hideProductContext', '精简产品提示', '从后续模型请求中省略可选的 DSH 产品介绍与界面说明。'],
@@ -2701,16 +2710,21 @@ window.__ModuleLoader__.load({
             }
             throw new Error(response.status === 404 ? outdated : '没有收到有效的模块状态，请刷新重试。');
           }
-          const defaults = { ...data.swarmDefaults, prompt: data.defaultPrompt }, prompts = {};
+          const defaults = { ...(data.swarmPreview ?? data.swarmDefaults), prompt: data.defaultPrompt }, prompts = {};
           for (const key of Object.keys(promptTypes)) {
-            if (typeof data.prompt === 'string' && typeof data[key] === 'string' && typeof defaults[key] === 'string') prompts[key] = data[key];
+            if (typeof data.prompt === 'string' && typeof data[key] === 'string' && typeof defaults[key] === 'string') {
+              prompts[key] = data.swarmPreview && !data.customPrompts?.includes(key) ? defaults[key] : data[key];
+            }
           }
           const savingPrompt = writing && Object.keys(promptTypes).find(key => typeof payload.patch[key] === 'string');
-          const ok = response.ok && !data.fault && (!savingPrompt || prompts[savingPrompt] === payload.patch[savingPrompt]);
+          const savingSteps = writing && Object.hasOwn(payload.patch, 'minimumSteps');
+          const ok = response.ok && !data.fault && (!savingPrompt || prompts[savingPrompt] === payload.patch[savingPrompt]) &&
+            (!savingSteps || data.minimumSteps === payload.patch.minimumSteps);
           publish({ revision: data.revision, values: data.values, status: data.status, unavailable: data.unavailable,
+            minimumSteps: data.minimumSteps, minimumStepsDefault: data.minimumStepsDefault,
             prompts, promptDefaults: defaults, customPrompts: data.customPrompts ?? Object.keys(prompts).filter(key => prompts[key] !== defaults[key]),
             error: data.error || data.fault || (ok ? '' : '操作未确认，请刷新核对。'), stale: !!data.fault,
-            note: ok && writing && !savingPrompt ? '开关已保存' : '', promptSaved: ok && savingPrompt });
+            note: ok && writing && !savingPrompt ? (savingSteps ? '步数红线已保存' : '开关已保存') : '', promptSaved: ok && savingPrompt });
           if (ok && writing) channel?.postMessage('refresh');
         } catch (error) {
           if (!dead && pending === controller) publish({ stale: true, error: controller.signal.aborted ? '请求超时，请刷新核对，勿重复操作。' : error.message || '模块状态读取失败，请刷新。' });
@@ -2738,7 +2752,8 @@ window.__ModuleLoader__.load({
         refresh, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }, getSnapshot: () => value,
         enabled: key => !dead && value.values[key] === true,
         update(key, next) {
-          const current = Object.hasOwn(promptTypes, key) ? value.prompts?.[key] : value.values[key];
+          const current = key === 'minimumSteps' ? value.minimumSteps
+            : Object.hasOwn(promptTypes, key) ? value.prompts?.[key] : value.values[key];
           const reset = value.customPrompts?.includes(key) && next === value.promptDefaults?.[key];
           if (!value.stale && value.revision != null && typeof next === typeof current && (next !== current || reset)) {
             return send({ action: 'update', revision: value.revision, patch: { [key]: next } });
@@ -2779,6 +2794,11 @@ window.__ModuleLoader__.load({
       .mon-modules .mon-prompt-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; }
       .mon-modules .mon-prompt-actions small { margin-right:auto; }
       .mon-modules button.mon-prompt-save { background:var(--dsw-alias-brand-primary,#097554); border-color:transparent; color:white; }
+      .mon-step-setting { display:flex; align-items:center; flex-wrap:wrap; gap:8px; border-top:1px solid var(--edge); padding:12px 0; }
+      .mon-step-setting label { border:0; padding:0; margin-right:auto; }
+      .mon-step-setting input { box-sizing:border-box; width:7em; padding:4px 8px; border-radius:8px; font:inherit; color:inherit;
+        background:var(--dsw-alias-bg-base,Canvas); border:1px solid var(--edge); }
+      .mon-step-setting small { flex-basis:100%; margin:0; }
       .mon-qualification { padding-bottom:12px; }
       .mon-qualification label { padding-bottom:8px; }
       .mon-qualification summary { font-size:12px; cursor:pointer; color:var(--dsw-alias-brand-primary,#097554); }
@@ -2815,6 +2835,31 @@ window.__ModuleLoader__.load({
         setDrafts(next);
       }, [drafts, state.prompts, state.customPrompts]);
       const waiting = state.revision == null || state.stale || !!state.saving;
+      const minimum = state.minimumSteps ?? defaultSteps;
+      const [stepDraft, setStepDraft] = React.useState(null);
+      React.useEffect(() => {
+        if (stepDraft !== null && Number(stepDraft) === minimum) setStepDraft(null);
+      }, [minimum, stepDraft]);
+      function stepEditor() {
+        if (state.minimumSteps == null) return null;
+        const value = stepDraft ?? String(minimum), n = Number(value);
+        const valid = Number.isSafeInteger(n) && n > 0;
+        const original = state.minimumStepsDefault ?? defaultSteps;
+        const save = () => { if (!waiting && valid && n !== minimum) void modules.update('minimumSteps', n); };
+        return h('div', { className: 'mon-step-setting' },
+          h('label', { htmlFor: 'mon-minimum-steps' }, '步数红线'),
+          h('input', { id: 'mon-minimum-steps', type: 'number', min: 1, step: 1, value,
+            'aria-label': '步数红线', 'aria-invalid': !valid, 'aria-describedby': 'mon-step-hint',
+            disabled: !!waiting, onChange: e => setStepDraft(e.currentTarget.value),
+            onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); save(); } } }),
+          h('button', { type: 'button', className: 'mon-prompt-save', disabled: !!waiting || !valid || n === minimum,
+            onClick: save }, '保存红线'),
+          h('button', { type: 'button', disabled: !!waiting || (stepDraft === null && minimum === original),
+            onClick: () => { setStepDraft(null); if (minimum !== original) void modules.update('minimumSteps', original); } }, '恢复默认红线'),
+          h('small', { id: 'mon-step-hint', role: valid ? undefined : 'alert' }, valid
+            ? `当前 ${minimum} 步，默认 ${original} 步。用于主会话和子代理达标、移植、自动清理与红绿框，不改变自动交接上限。`
+            : '请输入大于 0 的整数步数。'));
+      }
       function promptEditor() {
         if (state.revision == null) return null;
         const saved = state.prompts?.[promptKey], original = state.promptDefaults?.[promptKey];
@@ -2872,12 +2917,12 @@ window.__ModuleLoader__.load({
             h('div', { className: 'mon-turn-options' },
               ...[true, false].map(on => h('div', { key: String(on), 'data-current': checked === on ? '' : undefined },
                 h('span', null, on ? '开启（默认）' : '关闭', checked === on && h('b', null, '当前')),
-                h('strong', null, on ? '至少 16 步且至少 1 轮' : '至少 16 步且至少 2 轮')))),
-            h('p', null, '例如：16 步、1 轮，只有开启时合格。15 步、2 轮，开或关都不合格，因为步数不足。'),
+                h('strong', null, `至少 ${minimum} 步且至少 ${on ? 1 : 2} 轮`)))),
+            h('p', null, `例如：${minimum} 步、1 轮，只有开启时合格。${minimum - 1} 步、2 轮，开或关都不合格，因为步数不足。`),
             h('details', null, h('summary', null, '为什么主会话合格了，侧栏还有红框或红绿交替？'),
               h('p', null, '侧栏只给 6.3 Astra 和 gemini-4-neon-high 的主会话加框。主会话或任一直系子代理结束后未达标，主会话行就会红绿交替。首次请求失败且从未收到模型响应的会话不计入核验。'),
-              h('p', null, '全部达标后恢复常规灯效：0–16 步显示红框，第 17 步起绿框常亮。'),
-              h('p', null, '切换后会重新检查已有会话，蜂群核验、自动删除旧会话和子代理默认提示使用新轮数。主代理默认提示、自定义和留空的提示词保留，自动交接条件不变。'))),
+              h('p', null, `全部达标后恢复常规灯效：0–${minimum} 步显示红框，第 ${minimum + 1} 步起绿框常亮。`),
+              h('p', null, '修改后会重新检查已有会话，蜂群核验、子代理移植和自动删除旧会话使用新标准。自定义和留空的提示词保留，自动交接条件不变。'))),
           approve && h('div', { className: 'mon-state' },
             h('p', { role: 'alert' }, '开启后，符合条件的旧历史将被永久删除。请先备份或置顶重要会话。'),
             h('button', { type: 'button', onClick: () => setConfirm(null) }, '取消'), ' ',
@@ -2895,8 +2940,9 @@ window.__ModuleLoader__.load({
         promptEditor(),
         h('strong', null, '功能开关'),
         h('p', null, '开关自动保存，对当前 DSH 服务的所有窗口生效。绿框只影响本机显示。'),
-        ...groups.map(([label, rows], i) => h('div', { key: label }, h('h3', null, label), ...rows.map(row),
-          i === 0 && h(GlowSettings), i === 3 && info('lite'))));
+        ...groups.map(([label, rows], i) => h('div', { key: label }, h('h3', null, label),
+          i === 0 && stepEditor(), ...rows.map(row),
+          i === 0 && h(GlowSettings, { minimum }), i === 3 && info('lite'))));
     }
 
     // 由宿主按设置页 id 取图标。旧版没有声明图标插槽时沿用原生样式。
@@ -3320,11 +3366,12 @@ window.__ModuleLoader__.load({
       let unsubscribe, scheduled = false, closed = false;
       const checks = new Map();
       let checkTimer, checking;
-      let singleTurn = modules.enabled('singleTurn');
+      let singleTurn = modules.enabled('singleTurn'), minimum = modules.getSnapshot().minimumSteps;
       const stopRule = modules.subscribe(() => {
-        const next = modules.enabled('singleTurn');
-        if (singleTurn === next) return;
+        const next = modules.enabled('singleTurn'), steps = modules.getSnapshot().minimumSteps;
+        if (singleTurn === next && minimum === steps) return;
         singleTurn = next;
+        minimum = steps;
         checking?.abort();
         checking = undefined;
         checks.clear();
@@ -3457,7 +3504,7 @@ window.__ModuleLoader__.load({
         if (record.failed || p?.error || p?.state === 'error' || !Number.isSafeInteger(steps) || steps < 0) return false;
         const selection = values.modelSelection, route = selection?.next ?? selection?.lastUsed;
         if (!matches(route)) return false;
-        return earlyCount(steps) ? 'red' : 'green';
+        return earlyCount(steps, minimum) ? 'red' : 'green';
       }
       function refresh() {
         scheduled = false;
@@ -3917,7 +3964,7 @@ window.__ModuleLoader__.load({
               stopProjection = tone = undefined;
             }
             render();
-          }, prior);
+          }, prior, modules);
           return () => { stopProjection?.(); stop(); };
         };
         const list = ctx.sessions?.list;

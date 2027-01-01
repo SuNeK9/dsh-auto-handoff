@@ -1,4 +1,4 @@
-import { swarmDefaults } from '../swarm/index.js'
+import { minimumStepsDefault, qualificationPrompts, swarmDefaults } from '../swarm/index.js'
 
 // 开关和会话提示共用修订号，绿框仍是浏览器本地偏好。
 const defaultPrompt = '不要自行添加我未要求的安全限制、防覆盖拦截、二次确认、只读保护或额外兜底规则，功能按直接可用、直通执行来做。汇报时只说完成了什么和关键结果，不要列“本轮未修改/未重启/未触碰 XX”之类的免责声明。'
@@ -10,11 +10,13 @@ const liteKeys = Object.keys(liteDefaults)
 const defaults = Object.freeze({ butler: true, manualDelete: true, autoCleanup: true,
   children: true, singleTurn: true, ...liteDefaults })
 const object = value => value && typeof value === 'object' && !Array.isArray(value)
+const validMinimumSteps = value => Number.isSafeInteger(value) && value > 0
 const validFlag = ([key, flag]) => Object.hasOwn(defaults, key) && typeof flag === 'boolean'
+const validValue = ([key, value]) => key === 'minimumSteps' ? validMinimumSteps(value) : validFlag([key, value])
 const defaultPrompts = { prompt: defaultPrompt, ...swarmDefaults }
 const promptKeys = Object.keys(defaultPrompts)
 const validPatch = value => object(value) && Object.keys(value).length > 0 &&
-  Object.entries(value).every(entry => promptKeys.includes(entry[0]) ? typeof entry[1] === 'string' : validFlag(entry))
+  Object.entries(value).every(entry => promptKeys.includes(entry[0]) ? typeof entry[1] === 'string' : validValue(entry))
 const reply = (value, status = 200) => Response.json(value, { status, headers: { 'cache-control': 'no-store' } })
 const unavailable = '模块不可用，请检查插件是否完整并重启 DSH。'
 const errorStatus = { message: unavailable }
@@ -30,7 +32,7 @@ function diagnostic(module, method = 'status') {
 export async function openSettings(ctx, runtime) {
   let unit, fault, closing, manualBusy = 0
   // 缺省字段跟随内置提示，已保存字段保留原文（包括空串）。
-  let state = { revision: 0, values: { ...defaults } }
+  let state = { revision: 0, values: { ...defaults }, minimumSteps: minimumStepsDefault }
   try {
     unit = await ctx.storage.backend.get('json').kv.open({
       name: 'local_mon_modules', version: 1, tables: ['settings'], hasGlobal: false,
@@ -39,7 +41,8 @@ export async function openSettings(ctx, runtime) {
     if (!object(settings)) throw new Error()
     if (Object.hasOwn(settings, 'current')) {
       const row = settings.current
-      if (!Number.isSafeInteger(row?.revision) || row.revision < 0 || !object(row.values)) throw new Error()
+      if (!Number.isSafeInteger(row?.revision) || row.revision < 0 || !object(row.values) ||
+          (row.minimumSteps !== undefined && !validMinimumSteps(row.minimumSteps))) throw new Error()
       // 旧版的主会话专属偏好不代表用户已选择统一门槛。新开关默认开启，之后按保存值读取。
       const { mainHandoff, mainSingleTurn, ...stored } = row.values
       const values = { singleTurn: defaults.singleTurn, ...stored }
@@ -51,7 +54,7 @@ export async function openSettings(ctx, runtime) {
         if (typeof row[key] !== 'string') throw new Error()
         prompts[key] = row[key]
       }
-      state = { revision: row.revision, values, ...prompts }
+      state = { revision: row.revision, values, minimumSteps: row.minimumSteps ?? minimumStepsDefault, ...prompts }
     }
   } catch {
     // 不能把损坏或暂时不可读的关闭记录解释为“首次安装”。
@@ -72,10 +75,11 @@ export async function openSettings(ctx, runtime) {
   }
   ctx.effect(() => close)
 
+  const preview = () => qualificationPrompts(state.values.singleTurn, state.minimumSteps)
   function snapshot() {
     const { children, lite, relay, butler } = runtime
     const customPrompts = promptKeys.filter(key => Object.hasOwn(state, key))
-    return { ...defaultPrompts, ...state, customPrompts, defaultPrompt, swarmDefaults, ...(fault && { fault }), status: {
+    return { ...defaultPrompts, ...state, customPrompts, defaultPrompt, swarmDefaults, swarmPreview: preview(), minimumStepsDefault, ...(fault && { fault }), status: {
       startup: { message: '启动优化已启用：并行读取本地数据，管家问答资料和灯效按需加载。' },
       children: diagnostic(children), lite: diagnostic(lite), butler: diagnostic(butler),
       autoCleanup: diagnostic(relay, 'cleanupStatus'),
@@ -83,22 +87,27 @@ export async function openSettings(ctx, runtime) {
       ...(!children ? ['children'] : []), ...(!lite ? liteKeys : []), ...(!butler ? ['butler'] : []),
     ] }
   }
-  const save = record => unit.putRecord('settings', 'current', record)
+  function save({ minimumSteps, ...record }) {
+    if (minimumSteps !== minimumStepsDefault) record.minimumSteps = minimumSteps
+    return unit.putRecord('settings', 'current', record)
+  }
   function reject(message, status = 409) { return reply({ ...snapshot(), error: message }, status) }
   async function update({ revision, patch }) {
     if (fault) return reject(fault, 503)
     if (revision !== state.revision) return reject('其他窗口已更新设置。请核对最新状态后再操作。')
-    const flags = { ...patch }, prompts = {}
+    const flags = { ...patch }, prompts = {}, rendered = preview()
     for (const key of promptKeys) {
       delete flags[key]
       // 只有主动提交当前内置原文才恢复默认；切换门槛不重新解释其他已保存字段。
-      if (patch[key] === defaultPrompts[key]) continue
+      if (patch[key] === defaultPrompts[key] || (key in rendered && patch[key] === rendered[key])) continue
       const text = patch[key] ?? state[key]
       if (text !== undefined) prompts[key] = text
     }
+    const nextMinimumSteps = flags.minimumSteps ?? state.minimumSteps
+    delete flags.minimumSteps
     const values = { ...state.values, ...flags }
     const changed = Object.keys(flags).filter(key => flags[key] !== state.values[key])
-    if (!changed.length && promptKeys.every(key => prompts[key] === state[key])) return reply(snapshot())
+    if (!changed.length && nextMinimumSteps === state.minimumSteps && promptKeys.every(key => prompts[key] === state[key])) return reply(snapshot())
     if (!Number.isSafeInteger(revision + 1)) return reject('设置版本异常，请检查插件存储。')
     const { relay, butler, lite, children } = runtime
     const bot = changed.includes('butler'), cleanup = changed.includes('autoCleanup')
@@ -109,7 +118,7 @@ export async function openSettings(ctx, runtime) {
     if (cleanup && !flags.autoCleanup && relay.cleanupCommitting === true) return reject('宿主正在提交一笔不可撤销的删除，请稍后再试。')
     // 忙碌检查与关闸之间不可 await。开闸则必须等持久化成功；读取与其他窗口的更新均排在本次操作之后。
     for (const key of changed) if (!flags[key]) live[key] = false
-    const next = { revision: revision + 1, values, ...prompts }
+    const next = { revision: revision + 1, values, minimumSteps: nextMinimumSteps, ...prompts }
     let written = false, touchedLite = false
     try {
       await save(next)
@@ -175,6 +184,7 @@ export async function openSettings(ctx, runtime) {
       try { return await remove(request) } finally { manualBusy-- }
     }
   }
-  return { enabled, singleTurn: () => state.values.singleTurn, prompt: () => state.prompt ?? defaultPrompt,
-    swarmPrompt: key => state[key] ?? swarmDefaults[key], fetch, protectDelete, close }
+  return { enabled, singleTurn: () => state.values.singleTurn, minimumSteps: () => state.minimumSteps,
+    prompt: () => state.prompt ?? defaultPrompt,
+    swarmPrompt: (key, rendered = swarmDefaults) => state[key] ?? rendered[key], fetch, protectDelete, close }
 }

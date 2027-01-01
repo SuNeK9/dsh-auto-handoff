@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto'
 import { basename, dirname, join, resolve } from 'node:path'
 import { lstat, readdir, realpath, unlink } from 'node:fs/promises'
 
+import { meetsMinimum } from './modules/swarm/index.js'
+
 const safeId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,160}$/.test(id)
 const generation = /^session(?:\.v[1-9]\d*)?\.jsonl(?:\.zstd)?$/
 const bound = (registry, id) => registry.list().filter(w => w.sessionIds.includes(id))
-const minimumSteps = 16
 
 function service(ctx, name) {
   return typeof ctx.get === 'function' ? ctx.get(name) || ctx[name] : ctx[name]
@@ -38,7 +39,7 @@ async function qualification(ctx, relay, id) {
         !Number.isSafeInteger(stats?.turns) || stats.turns < 0) {
       return { ok: false, reason: 'unverified' }
     }
-    if (stats.steps < minimumSteps || stats.turns < turns) return { ok: false, reason: 'unqualified' }
+    if (!meetsMinimum(stats, turns, relay.sessions.minimumSteps?.())) return { ok: false, reason: 'unqualified' }
     return { ok: true }
   } finally { view?.[Symbol.dispose]?.() }
 }

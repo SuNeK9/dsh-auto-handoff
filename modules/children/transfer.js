@@ -10,10 +10,10 @@ const relevant = m => ['agent-message','subagent-settled'].includes(m?.source?.k
 const entry = ({ id, createdAt, mode, label, name }) => ({ id, createdAt, mode,
   ...(label != null && { label }), ...(name && { name }) })
 
-function finished(values, turns) {
+function finished(values, turns, steps) {
   const { subagentTiming: timing, sessionStats: stats, inbox, goal } = values ?? {}
   return timing?.lastTurnCompleted === true && !timing.active && mailboxEmpty(inbox) &&
-    (goal?.goal ?? goal?.current)?.phase !== 'active' && stats && meetsMinimum(stats, turns)
+    (goal?.goal ?? goal?.current)?.phase !== 'active' && stats && meetsMinimum(stats, turns, steps)
 }
 
 // 保留 Cordis 的原始 this、服务生命周期及可释放的 Session 观察租约。
@@ -156,18 +156,18 @@ export function installOwnership(ctx, relay, singleTurn) {
   async function prepare(source, target) {
     const manager = bind(), query = service(ctx, 'sessionQuery')
     const rows = catalog(ctx, source), parent = ctx.agents.get(source.id)
-    const turns = singleTurn() ? 1 : 2
+    const turns = singleTurn() ? 1 : 2, steps = relay.sessions?.minimumSteps?.()
     const keep = await Promise.all(rows.map(async row => {
       if (row.mode === 'external' || manager?.resident.has(row.id)) return false
       const s = ctx.sessions.get(row.id)
       if (s) return s.header.parentSession === source.id && ctx.agents.get(row.id)?.status !== 'running' &&
-        finished(readProjections(ctx, s, keys), turns)
+        finished(readProjections(ctx, s, keys), turns, steps)
       const view = await query.observeSession(row.id)
       try {
         if (view.header.origin !== 'subagent' || view.header.parentSession !== source.id || view.header.createdAt !== row.createdAt) {
           throw Error('子代理目录与当前归属不符：' + row.id)
         }
-        return finished(view.projections?.values, turns)
+        return finished(view.projections?.values, turns, steps)
       } finally { view[Symbol.dispose]?.() }
     }))
     const children = rows.filter((row, i) => !keep[i] || manager?.resident.has(row.id) ||

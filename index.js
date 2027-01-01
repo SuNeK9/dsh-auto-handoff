@@ -177,6 +177,7 @@ export async function apply(ctx, config = {}) {
   const settings = prefs.value, unit = tickets.value
   sessions.cleanupEnabled = () => settings.enabled('autoCleanup')
   sessions.singleTurn = settings.singleTurn
+  sessions.minimumSteps = settings.minimumSteps
   sessions.childEnabled = () => settings.enabled('children') && !!runtime.children
   sessions.guardChildren = (source, residents) => runtime.children?.guard(source, residents)
   sessions.revision = (source, seq, pause) => sourceRevision(ctx, source, seq, pause)

@@ -2,6 +2,7 @@ import { lstat, open, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 
+export const followupRule = '未达标子代理可续派其他工作，续派任务不要求与原主题相同。'
 const MAX_BYTES = 64 * 1024
 const sections = ['任务目标', '已完成改动', '已验证状态', '下一步立刻执行', '关键约束与已排雷事项', '用户偏好']
 const marker = id => `<!-- AUTO_HANDOFF:${id} -->`
@@ -58,7 +59,9 @@ ${moving ? '未完成按 READY 转交。' : 'READY 只表示交接单已保存�
 ${placement}
 只写一份 HANDOFF.md，首行 ${marker(id)}，次行 # 项目或任务短名（不含版本、分支或序号），简写六节：
 ${sections.map((title, i) => `## ${i + 1}. ${title}`).join('\n')}
-回执中的示例路径必须换成实际写入的相对路径。${isolated == null ? `使用专用位置时，末行路径原样填 ${separate}。` : ''}仅写入成功且未取消时，${receipt}`
+${folderRule}
+回执中的示例路径必须换成实际写入的相对路径。${isolated == null ? `使用专用位置时，末行路径原样填 ${separate}。` : ''}仅写入成功且未取消时，${receipt}
+输出规范：回执必须独占最终回复的末行，只写标记、完整编号和实际相对路径，不加说明、标点或 Markdown，之后不再输出。${followupRule}`
 }
 
 // Only the final line of the final assistant message is eligible, never tool output.

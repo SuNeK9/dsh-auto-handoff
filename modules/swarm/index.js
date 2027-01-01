@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, realpath } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
-import { documentLocation, folderRule, readDocument } from '../../document.js'
+import { documentLocation, folderRule, followupRule, readDocument } from '../../document.js'
 import { modelAllowsAuto } from '../../bot/policy.js'
 import { matchesModel } from '../astra/images.js'
 import { id, readProjections, service } from '../children/evidence.js'
 import { kind as childHandoff } from '../children/notices.js'
 
-const minimumSteps = 16
+export const minimumStepsDefault = 16
 const requiredTurns = singleTurn => singleTurn ? 1 : 2
 const dispatch = new Set(['subagent', 'subagent_fork', 'send_message'])
 const controls = new Set(['list_agents', 'interrupt_agent', 'list_subagent_models', 'ask_user_question',
@@ -129,9 +129,17 @@ export function createPromptScope(ctx, sessions) {
 const lead = '蜂群模式已开启。主会话只协调、委派和汇总；查阅、修改、测试及独立复核均交本地子代理。' +
   '别把活分的这么细，不要控制子代理数量。按完整任务或模块分工，相关的实现、测试、修复和验收尽量交给同一个子代理；人数按实际任务需要决定。' +
   '明确各自范围、目录、授权和验收，互不覆盖；独立任务同一步分派。' +
-  '主代理必须主动让子代理达标。逐一核对每个子代理的累计步数和轮数。发现未达标，立即联系原子代理，在原任务范围内安排有实际价值的补充工作，跟进并复核，直到两项都达标。不得空转、重复测试或另派凑数。' +
-  '用户可发“退出蜂群模式”。'
+  '主代理必须主动让子代理达标。逐一核对每个子代理的累计步数和轮数。发现未达标，立即联系原子代理，安排有实际价值的补充工作，跟进并复核，直到两项都达标。' +
+  `不得空转、重复测试或另派凑数。用户可发“退出蜂群模式”。\n${followupRule}`
 const worker = `你是蜂群子代理，不是主会话。遵守原委派和用户限制。${folderRule}`
+export function qualificationPrompts(singleTurn, steps) {
+  const turns = requiredTurns(singleTurn)
+  return {
+    swarmLead: lead.replace('主代理必须主动让子代理达标。',
+      `主代理和每个子代理按各自的 DSH 会话累计至少 ${steps} 步且至少 ${turns} 轮，主代理必须主动让子代理达标。`),
+    swarmWorker: `${worker}本会话按 DSH 原生累计至少 ${steps} 步且至少 ${turns} 轮；已计入的继承历史不扣除。`,
+  }
+}
 
 export const swarmDefaults = Object.freeze({ swarmLead: lead, swarmWorker: worker })
 
@@ -170,8 +178,8 @@ const natural = n => Number.isSafeInteger(n) && n >= 0
 function totalsOf({ sessionStats: stats }) {
   if (natural(stats?.steps) && natural(stats.turns)) return { steps: stats.steps, turns: stats.turns }
 }
-export const meetsMinimum = (stats, turns) => stats.steps >= minimumSteps && stats.turns >= turns
-const progress = (stats, turns) => `${stats.steps}/${minimumSteps} 步、${stats.turns}/${turns} 轮`
+export const meetsMinimum = (stats, turns, steps = minimumStepsDefault) => stats.steps >= steps && stats.turns >= turns
+const progress = (stats, turns, steps) => `${stats.steps}/${steps} 步、${stats.turns}/${turns} 轮`
 function swarmTotals(ctx, session) {
   try { return totalsOf(readProjections(ctx, session, ['sessionStats'])) }
   catch { return undefined }
@@ -220,21 +228,21 @@ async function endedWithWork(source, end, floor = source.inheritedEventCount ?? 
   return false
 }
 
-function childShortfall(values, row, turns, source, end, floor) {
+function childShortfall(values, row, turns, source, end, floor, minimumSteps) {
   const { subagent, subagentTiming: timing, inbox } = values
   const stats = totalsOf(values)
-  return !!stats && !meetsMinimum(stats, turns) && subagent?.mode === row.mode && subagent.label === row.label &&
+  return !!stats && !meetsMinimum(stats, turns, minimumSteps) && subagent?.mode === row.mode && subagent.label === row.label &&
     typeof timing?.lastTurnCompleted === 'boolean' && !timing.active && emptyInbox(inbox) &&
     (timing.lastTurnCompleted || endedWithWork(source, end, floor))
 }
 
-function mainShortfall(values, turns, source, end, floor) {
+function mainShortfall(values, turns, source, end, floor, minimumSteps) {
   const stats = totalsOf(values)
-  return !!stats && !meetsMinimum(stats, turns) && emptyInbox(values.inbox) && endedWithWork(source, end, floor)
+  return !!stats && !meetsMinimum(stats, turns, minimumSteps) && emptyInbox(values.inbox) && endedWithWork(source, end, floor)
 }
 
 // 只读当前可见父行及其直系目录。活动/清退中的子不下结论，冷记录变更才重读；不保留历史或消息。
-export function createSidebarCheck(ctx, singleTurn = () => true, ownership) {
+export function createSidebarCheck(ctx, singleTurn = () => true, ownership, minimumSteps = () => minimumStepsDefault) {
   const cache = new Map(), running = new Map(), ended = new WeakMap(), inflight = new Map()
   function start(info) {
     if (!info?.local || !id(info.id) || !id(info.runId)) return
@@ -257,13 +265,13 @@ export function createSidebarCheck(ctx, singleTurn = () => true, ownership) {
     return rows.filter(r => id(r?.id) && natural(r.createdAt) && ['continuable', 'one-shot'].includes(r.mode))
       .map(({ id, createdAt, mode, label }) => ({ id, createdAt, mode, label }))
   }
-  async function cold(key, turns, parent, row) {
+  async function cold(key, turns, parent, row, steps) {
     if (live(key)) return
     const stat = await ctx.sessionPersistence.stat(key)
     const valid = h => row ? child(ownership?.headerOf(h) ?? h, parent, row) : main(h, key)
     if (!stat?.revision || !valid(stat.header) || live(key)) return
     const saved = cache.get(key)
-    if (saved?.revision === stat.revision && saved.turns === turns && saved.created === stat.header.createdAt &&
+    if (saved?.revision === stat.revision && saved.turns === turns && saved.steps === steps && saved.created === stat.header.createdAt &&
         saved.parent === parent && saved.mode === row?.mode && saved.label === row?.label) return saved.value
     const view = await service(ctx, 'sessionQuery').observeSession(key)
     let value
@@ -274,64 +282,68 @@ export function createSidebarCheck(ctx, singleTurn = () => true, ownership) {
           (persistedEventCount != null && persistedEventCount !== cursor + 1)) return
       if (row) {
         if (childKeys.some(k => p.meta?.[k]?.error)) return
-        value = await childShortfall(p.values, row, turns, view.data ?? view, cursor + 1, view.inheritedEventCount)
+        value = await childShortfall(p.values, row, turns, view.data ?? view, cursor + 1, view.inheritedEventCount, steps)
       } else {
         const rows = p.meta?.subagentCatalog?.error ? [] : entries(p.values.subagentCatalog)
         const short = !p.meta?.sessionStats?.error && !p.meta?.inbox?.error &&
-          await mainShortfall(p.values, turns, view.data ?? view, cursor + 1, view.inheritedEventCount)
+          await mainShortfall(p.values, turns, view.data ?? view, cursor + 1, view.inheritedEventCount, steps)
         value = { rows, short }
       }
     } finally { view[Symbol.dispose]() }
     if ((await ctx.sessionPersistence.stat(key))?.revision !== stat.revision || live(key)) return
     if (cache.size >= 2048) cache.delete(cache.keys().next().value)
-    cache.set(key, { revision: stat.revision, turns, created: stat.header.createdAt, parent, mode: row?.mode, label: row?.label, value })
+    cache.set(key, { revision: stat.revision, turns, steps, created: stat.header.createdAt, parent, mode: row?.mode, label: row?.label, value })
     return value
   }
-  async function short(parent, row, turns) {
+  async function short(parent, row, turns, steps) {
     if (running.has(row.id)) return false
     const s = ctx.sessions.get(row.id)
-    if (!s) return cold(row.id, turns, parent, row)
+    if (!s) return cold(row.id, turns, parent, row, steps)
     const agent = ctx.agents.get(row.id)
     if (ended.get(s) !== s.seq || !child(s.header, parent, row) || agent && agent.status !== 'idle') return false
     const end = s.seq
-    return await childShortfall(readProjections(ctx, s, childKeys), row, turns, s, end) &&
+    return await childShortfall(readProjections(ctx, s, childKeys), row, turns, s, end, undefined, steps) &&
       ctx.sessions.get(row.id) === s && s.seq === end && (ctx.agents.get(row.id)?.status ?? 'idle') === 'idle'
   }
-  async function inspect(key, turns) {
+  async function inspect(key, turns, steps) {
     const s = ctx.sessions.get(key)
     let rows
     if (s) {
       if (!main(s.header, key)) return false
       const end = s.seq, values = readProjections(ctx, s, mainKeys)
       const idle = () => (ctx.agents.get(key)?.status ?? 'idle') === 'idle'
-      if (idle() && await mainShortfall(values, turns, s, end) && s.seq === end && ctx.sessions.get(key) === s && idle()) return true
+      if (idle() && await mainShortfall(values, turns, s, end, undefined, steps) && s.seq === end && ctx.sessions.get(key) === s && idle()) return true
       rows = entries(values.subagentCatalog)
     } else {
-      const state = await cold(key, turns)
+      const state = await cold(key, turns, undefined, undefined, steps)
       if (!state) return false
       if (state.short) return true
       rows = state.rows
     }
     for (const row of rows) {
       try {
-        if (await short(key, row, turns) && !running.has(row.id) && ctx.sessions.get(key) === s) return true
+        if (await short(key, row, turns, steps) && !running.has(row.id) && ctx.sessions.get(key) === s) return true
       } catch { /* 单个子记录不可读不影响其他子代理。 */ }
     }
     return false
   }
   function check(key) {
     const turns = requiredTurns(singleTurn())
-    const token = `${turns}:${key}`
-    if (!inflight.has(token)) inflight.set(token, inspect(key, turns).catch(() => false).finally(() => inflight.delete(token)))
+    const steps = minimumSteps()
+    const token = `${steps}:${turns}:${key}`
+    if (!inflight.has(token)) inflight.set(token, inspect(key, turns, steps).catch(() => false).finally(() => inflight.delete(token)))
     return inflight.get(token)
   }
   return { start, finish, check }
 }
 
 /** 驻留期策略，不写会话偏好或交接票据。绝不创建、复活、打断或轮询代理。 */
-export function installSwarm(ctx, relay, prompt, singleTurn = () => true, scope = createPromptScope(ctx, relay.sessions)) {
-  const sidebar = createSidebarCheck(ctx, singleTurn, relay.sessions?.ownership)
-  prompt ??= key => swarmDefaults[key]
+export function installSwarm(ctx, relay, prompt, singleTurn = () => true,
+  scope = createPromptScope(ctx, relay.sessions), minimumSteps = relay.sessions?.minimumSteps) {
+  const currentMinimum = minimumSteps ?? (() => minimumStepsDefault)
+  const sidebar = createSidebarCheck(ctx, singleTurn, relay.sessions?.ownership, currentMinimum)
+  prompt ??= (key, defaults) => defaults[key]
+  const promptText = key => prompt(key, minimumSteps ? qualificationPrompts(singleTurn(), currentMinimum()) : swarmDefaults)
   const states = new WeakMap(), pending = new WeakMap(), receipts = new WeakMap(), runs = new Map()
   let closed = false
   const live = a => !!a?.session && a.id === a.session.id && ctx.agents.get(a.id) === a && ctx.sessions.get(a.id) === a.session
@@ -485,10 +497,11 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true, scope 
         agent.inbox.nextStep.length || agent.inbox.nextTurn.length || !active(r)) return
     const stats = swarmTotals(ctx, r.session)
     // 同一轮内追加步骤不会增加轮数。
-    if (!stats || stats.steps >= minimumSteps) return
+    const minimum = currentMinimum()
+    if (!stats || stats.steps >= minimum) return
     if (r.nudges && stats.steps <= r.at + 1) return
     r.nudges++; r.at = stats.steps; r.canContinue = false
-    const value = progress(stats, requiredTurns(singleTurn()))
+    const value = progress(stats, requiredTurns(singleTurn()), minimum)
     agent.steer(notice(`会话累计 ${value}，尚未达标`,
       `会话累计 ${value}。仅在原范围内还有实质验证可做时继续，例如复核未覆盖的边界、负例和回归；保留已完成结果并汇报证据。` +
       '若已无必要工作、受阻、取消或需交接，以【蜂群停止】说明未达标原因，勿空转、重派或扩大权限。'))
@@ -515,11 +528,11 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true, scope 
     if (!inbox) receipts.set(r.parent, inbox = new Map())
     inbox.set(r.receipt, { child: info.id, rows })
   }
-  function report({ id, totals, normal, skip }, turns) {
+  function report({ id, totals, normal, skip }, turns, minimum = currentMinimum()) {
     if (skip) return { text: `${id}：未收到模型响应，不计入核验`, problem: false }
     if (!totals) return { text: `${id}：无法核验步数和轮数，不能认定达标`, problem: true }
-    const problem = !meetsMinimum(totals, turns)
-    const text = `${id}：${progress(totals, turns)}，${problem ? '未达标' : '达标'}${normal ? '' : '（本次未正常结算）'}`
+    const problem = !meetsMinimum(totals, turns, minimum)
+    const text = `${id}：${progress(totals, turns, minimum)}，${problem ? '未达标' : '达标'}${normal ? '' : '（本次未正常结算）'}`
     return { text, problem }
   }
 
@@ -535,12 +548,12 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true, scope 
     const s = agent.session, notes = [], state = states.get(s), run = runs.get(agent.id)
     const claimed = messages.filter(m => decision.messages.includes(m))
     const inbox = receipts.get(agent)
-    const results = [], turns = requiredTurns(singleTurn())
+    const results = [], turns = requiredTurns(singleTurn()), minimum = currentMinimum()
     for (const m of claimed) {
       if (m.source?.kind !== 'subagent-settled') continue
       const result = inbox?.get(m.id)
       if (result && result.child === m.source.senderSessionId) {
-        for (const row of result.rows) results.push(report(row, turns))
+        for (const row of result.rows) results.push(report(row, turns, minimum))
         inbox.delete(m.id)
       } else if (state?.mode || run) results.push({ text: '有原生结算无法核验累计步数和轮数，不计达标', problem: true })
     }
@@ -557,13 +570,13 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true, scope 
       else if (on || state?.mode && (payload.step === 1 || claimed.some(owner))) {
         if (busy(s)) notes.push(notice('蜂群让位于主交接', '交接优先：只整理进度与核验结果，禁止新委派和唤醒旧子，不等待补步。'))
         else if (enabled) {
-          const text = prompt('swarmLead')
+          const text = promptText('swarmLead')
           if (text) notes.push(notice('蜂群模式已开启', text))
         }
       }
     } else if (enabled && run?.child === agent && !run.assigned && active(run) && claimed.some(m => assigned(run, m)) &&
         !decision.messages.some(m => m.source?.kind === childHandoff)) {
-      const text = prompt('swarmWorker')
+      const text = promptText('swarmWorker')
       if (text) notes.push(notice('蜂群子代理', text))
     }
     return notes.length ? { ...decision, messages: [...decision.messages, ...notes] } : decision
