@@ -1,4 +1,4 @@
-import { ownStats } from './modules/swarm/stats.js'
+import { activityProjection, ownStats } from './modules/swarm/stats.js'
 import { installBot } from './bot/http.js'
 import { createBotActions } from './bot/actions.js'
 import { installCompression } from './modules/lite/compact.js'
@@ -64,6 +64,14 @@ export function endpoint(ctx, sessions, relay, reservations, shortfall = createS
       const ownSteps = Object.fromEntries(ids.flatMap((id, i) => flags[i]?.ownSteps === undefined ? [] : [[id, flags[i].ownSteps]]))
       if (relay.closed) return unloading()
       return reply({ shortfallIds: ids.filter((_, i) => flags[i]?.short ?? flags[i]), ...(Object.keys(ownSteps).length && { ownSteps }) })
+    }
+    if (action === 'sidebarReasons') {
+      if (relay.closed) return unloading()
+      if (!validId(sessionId) || Object.keys(data).length !== 2) return reply({ error: '会话标识无效' }, 400)
+      try {
+        const result = await shortfall.reasons(sessionId)
+        return relay.closed ? unloading() : reply(result)
+      } catch { return reply({ error: '侧栏核验暂时不可用' }, 503) }
     }
     // 只匹配已登记提供商的本机目录。按提供商一次返回命中显示名的 ID，不收会话或控制参数。
     if (action === 'sidebarModels') {
@@ -187,6 +195,7 @@ async function optional(label, install) {
 }
 
 export async function apply(ctx, config = {}) {
+  await ctx.sessionProjections.register?.(activityProjection)
   const sessions = createSessions(ctx)
   sessions.resumeCounters = createProgress()
   const runtime = { resume: createResumeState() }
@@ -198,7 +207,7 @@ export async function apply(ctx, config = {}) {
   const [prefs, tickets] = await Promise.allSettled([
     openSettings(ctx, runtime, limits(config)),
     Promise.resolve().then(() => ctx.storage.backend.get('json').kv.open({
-      name: 'local_auto_handoff', version: 1, tables: ['jobs', 'monitor', 'reservations'], hasGlobal: false,
+      name: 'local_auto_handoff', version: 1, tables: ['jobs', 'monitor', 'reservations', 'transfers'], hasGlobal: false,
     })),
   ])
   if (prefs.status === 'rejected') {
@@ -208,6 +217,7 @@ export async function apply(ctx, config = {}) {
   if (tickets.status === 'rejected') throw tickets.reason
   const settings = prefs.value, unit = tickets.value
   compressionGate = settings.compressionGate
+  sessions.automation = settings.automation
   sessions.cleanupEnabled = () => settings.enabled('autoCleanup')
   sessions.minimumTurns = settings.minimumTurns
   sessions.minimumSteps = settings.minimumSteps
@@ -229,7 +239,7 @@ export async function apply(ctx, config = {}) {
     try { snapshot = await unit.loadAll() }
     finally { runtime.children = await children; installing = false }
     await relay.restore(snapshot)
-    sessions.ownership = installOwnership(ctx, relay, settings.minimumTurns)
+    sessions.ownership = installOwnership(ctx, relay, settings.minimumTurns, snapshot.tables.transfers)
     sessions.moveRuns = (parent, next, ids) => {
       runtime.children?.move(parent, next, ids)
       sessions.moveSwarm?.(parent, next, ids)
@@ -243,7 +253,6 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => () => relay.close())
   // 独立于 Lite，在每次会话组装时读取已提交的原文；注册随注入作用域释放。
   await ctx.inject(['systemPrompt'], scope => prompts.register(scope, settings.prompt))
-  sessions.automation = settings.automation
   sessions.resumeReady = agent => runtime.resume.ready?.(agent) ?? false
   await ctx.inject(['llm', 'tokenMeter'], scope => installResume(scope, sessions, relay, settings, runtime.resume))
   const shortfall = installSwarm(ctx, relay, settings.swarmPrompt, settings.minimumTurns, prompts)

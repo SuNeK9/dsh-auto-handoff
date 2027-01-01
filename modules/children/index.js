@@ -1,5 +1,5 @@
 import { authorizedPair, parentLive, checkTree, digest, id, ownerKey, project, settledAfterRestart, ticketKey, uncertain } from './evidence.js'
-import { alertParent, hasSummary, kind, request, review, trackWork } from './notices.js'
+import { alertParent, hasSummary, kind, request, review, stripChildNotices, trackWork } from './notices.js'
 
 const valid = n => Number.isSafeInteger(n) && n > 0
 const hex = s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
@@ -29,18 +29,39 @@ async function bounded(task, signal) {
 export async function installChildren(ctx, { sessions, relay, resuming, config = {}, enabled = () => false }) {
   // 子模块独立计量，不跟随主会话的自动交接线。
   const tokenLimit = () => valid(config.tokenLimit) ? config.tokenLimit : 240000
-  const runs = new Map(), claims = new Map(), ended = new Set(), receipts = new WeakMap()
+  const runs = new Map(), claims = new Map(), ended = new Set()
   const restored = new Set(), latest = new Map()
-  let closed = false, broken = false, unit, message = '子代理移植已开启。子代理接近自身上下文限额时，立即通知直接父并请求收尾。'
+  const ready = '子代理移植已开启。子代理接近自身上下文限额时只通知直接父，达限后才提示收尾。'
+  let closed = false, broken = false, unit, message = ready, epoch
   let writes = Promise.resolve()
   const on = () => {
     try { return !closed && enabled() === true } catch { return false }
   }
+  // 只撤销自动提示；手动移植、驻留关系及已发票据的原生结算独立于当前模式。
+  function resetNotices() {
+    epoch = undefined
+    message = ready
+    for (const r of runs.values()) {
+      r.noticeFrom = r.session?.seq
+      r.alerts.clear()
+      r.pending.clear()
+      r.calls.clear()
+      r.reason = r.tasks = r.lastAction = undefined
+      r.files = []
+    }
+  }
+  function active() {
+    if (on() && sessions.automation?.()?.mode === 'handoff') {
+      return epoch ??= { ids: new Set(), receipts: new WeakMap() }
+    }
+    if (epoch) resetNotices()
+  }
+  sessions.currentChildNotice = item => active()?.ids.has(item.id) === true
   const phase = parent => relay?.records?.get(parent.id)?.phase
   const current = run => !closed && runs.get(run.info.id) === run
-  const allowed = run => on() && !broken && !run.conflict && !run.foreign &&
+  const allowed = (run, cycle) => !!cycle && active() === cycle && !resuming?.has(run.child) && !broken && !run.conflict && !run.foreign &&
     !relay?.closed && !relay?.deleting?.has(run.parent.id) && !inTransfer.has(phase(run.parent))
-  const permitted = run => current(run) && allowed(run) && authorizedPair(ctx, run)
+  const permitted = (run, cycle) => current(run) && allowed(run, cycle) && authorizedPair(ctx, run)
 
   try {
     unit = await ctx.storage.backend.get('json').kv.open({
@@ -89,36 +110,36 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
   }
 
   // 预警与硬限分级去重。父报告不依赖子代理还能否获准下一模型步。
-  function detect(r, reason, value, limit, seq) {
-    if (!on() || r.turn == null || !r.assigned || !r.key || r.foreign || value < Math.max(1, Math.floor(limit * 0.9))) return
-    const hard = value >= limit, key = reason + (hard ? ':limit' : ':warn')
-    const turn = r.turn, risk = { reason, value, limit, hard, seq, turn }
-    if (hard) r.reason = risk
-    if (r.alerts.has(key) || r.pending.has(key) || (!hard && r.alerts.has(reason + ':limit'))) return
+  function detect(r, cycle, value, limit, seq) {
+    if (r.turn == null || !r.assigned || !r.key || !allowed(r, cycle)) return
+    const hard = value >= limit, key = hard ? 'limit' : 'warn'
+    if (!hard) r.reason = undefined
+    if (value < Math.max(1, Math.floor(limit * 0.9))) return
+    const { turn, parent } = r, risk = { value, limit, hard, seq, turn, cycle }
+    if (hard) r.reason ??= risk
+    if (r.alerts.has(key) || r.pending.has(key) || (!hard && r.alerts.has('limit'))) return
     r.pending.set(key, risk)
-    // 子收尾需运行中且没有外部输入。父侧报告不插入子会话，不能被子 inbox 或同拍 turn/end 吞掉。
-    const valid = () => allowed(r) && latest.get(r.info.id) === r.info.runId &&
+    // 预警不进子收件箱。目录核验期间可能换父、切模式、换代或已到硬线。
+    const valid = () => allowed(r, cycle) && r.parent === parent && latest.get(r.info.id) === r.info.runId &&
       (risk.terminal ? parentLive(ctx, r) : current(r) && r.turn === turn && authorizedPair(ctx, r, true))
     queueMicrotask(async () => {
       try {
         if (!valid()) return
         const directoryCurrent = await (risk.directory ??= bounded(project(ctx, sessions, r)))
         if (!directoryCurrent?.(!!risk.terminal) || !valid()) return
-        if (!hard && (r.alerts.has(reason + ':limit') || r.pending.has(reason + ':limit'))) return
-        r.parent.steer(risk.terminal ?? alertParent(ctx, r, risk))
+        if (!hard && (r.alerts.has('limit') || r.pending.has('limit'))) return
+        const note = risk.terminal ?? alertParent(ctx, r, risk)
+        cycle.ids.add(note.id)
+        parent.steer(note)
         r.alerts.add(key)
         message = '已向直接父投递子代理限额报告'
-        if (!risk.terminal && !hard && !r.reason && !r.warned && !r.issued && permitted(r)) {
-          r.child.steer(request(ctx, r, risk))
-          r.warned = true
-        }
-      } catch { message = manual }
-      finally { r.pending.delete(key) }
+      } catch { if (active() === cycle) message = manual }
+      finally { if (r.pending.get(key) === risk) r.pending.delete(key) }
     })
   }
   sessions.childClosing = agent => {
     const run = runs.get(agent.id)
-    return on() && run?.child === agent && (run.alerts.size > 0 || run.pending.size > 0)
+    return run?.child === agent && !!run.reason && allowed(run, run.reason.cycle)
   }
 
   function observe(s, event) {
@@ -152,7 +173,7 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
       // 下一拍宿主可能已释放子会话；在仍能核验身份、目录和累计值时固化终态证据。
       try {
         for (const risk of r.pending.values()) {
-          if (risk.turn !== data.turn || !allowed(r) || !authorizedPair(ctx, r, true)) continue
+          if (risk.turn !== data.turn || !allowed(r, risk.cycle) || !authorizedPair(ctx, r, true)) continue
           risk.end = data.reason?.kind ?? 'unknown'
           risk.terminal = alertParent(ctx, r, risk)
           risk.directory ??= bounded(project(ctx, sessions, r)).catch(() => undefined)
@@ -161,50 +182,51 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
       r.reason = undefined
     } else if (r.turn != null && data.turn === r.turn) {
       if (type === 'step/end') r.steps++
-      else if (type === 'compaction/start' || type === 'compaction/summary') {
-        // 自动续接借用原生压缩事务，不能把换段本身当成子代理耗尽上下文。
-        if (!resuming?.has(r.child)) detect(r, 'compact', 1, 1, seq)
-      } else if (on()) trackWork(r, type, data)
+      // 用户主动压缩、宿主常规压缩和自动续接均不等于实际达限。
+      else if (type === 'compaction/summary') r.reason = undefined
+      else if (active()) trackWork(r, type, data)
     }
   }
 
   function changed(s, key, value, seq) {
-    if (key !== 'contextPressure' || !on()) return
+    if (key !== 'contextPressure') return
     const r = runs.get(s.id)
     const n = value?.projectedTokens ?? value?.pressureTokens
-    if (!r || r.session !== s || !Number.isSafeInteger(seq) || seq < r.first || seq < (s.inheritedEventCount ?? 0) || seq < (r.pressureSeq ?? 0) ||
+    if (!r || r.session !== s || !Number.isSafeInteger(seq) || seq < (r.noticeFrom ?? r.first) || seq < (s.inheritedEventCount ?? 0) || seq < (r.pressureSeq ?? 0) ||
         seq < s.firstLiveSeq || !Number.isFinite(n) || n < 0) return
+    const cycle = active()
+    if (!cycle || resuming?.has(r.child)) { r.noticeFrom = seq + 1; return }
     // 回调中不读其他投影，避免推进兄弟游标。只记录在途回合的真实压力变化。
     const event = s.eventAt(seq)
     if (event?.seq !== seq || ['turn/end', 'session/header', 'session/fork'].includes(event.type)) return
     if (event.data?.turn != null && event.data.turn !== r.turn) return
     r.pressureSeq = seq
-    detect(r, 'context', n, tokenLimit(), seq)
+    detect(r, cycle, n, tokenLimit(), seq)
   }
 
-  async function prepare(run, payload, decision) {
-    if (!run.key || !run.reason || !run.assigned || run.turn == null || run.turn !== payload.turn ||
-        run.issued || run.busy || claims.has(run.key) || payload.signal?.aborted ||
+  async function prepare(run, payload, decision, cycle) {
+    const { key, reason } = run
+    if (!key || !reason || reason.cycle !== cycle || !run.assigned || run.turn == null || run.turn !== payload.turn ||
+        run.issued || run.busy || claims.has(key) || payload.signal?.aborted ||
         decision.messages.some(m => ['user', 'agent-message'].includes(m.source?.kind))) return
-    if (!permitted(run)) { message = manual; return }
+    const valid = () => !payload.signal?.aborted && run.key === key && run.reason === reason &&
+      run.turn === payload.turn && permitted(run, cycle)
+    if (!valid()) return
     run.busy = true
     try {
       const directoryCurrent = await bounded(project(ctx, sessions, run), payload.signal)
-      if (!directoryCurrent?.() || payload.signal?.aborted || !permitted(run) || claims.has(run.key)) {
-        message = manual
-        return
-      }
-      const note = request(ctx, run, run.reason)
+      if (!valid() || !directoryCurrent?.() || claims.has(key)) return
+      const note = request(ctx, run, reason)
       const row = { owner: ownerKey(run.source), cursor: run.source.seq, epoch: digest(run.info.runId), ticket: note.id, state: 'pending' }
-      const saved = await bounded(record(run.key, row), payload.signal)
-      if (!saved || payload.signal?.aborted || !permitted(run) || !directoryCurrent() || run.turn !== payload.turn) {
-        if (!closed) void record(run.key, { ...row, state: 'skipped' })
-        message = manual
+      const saved = await bounded(record(key, row), payload.signal)
+      if (!saved || !valid() || !directoryCurrent()) {
+        const pending = claims.get(run.key)
+        if (!closed && pending?.state === 'pending' && pending.ticket === note.id) void record(run.key, { ...pending, state: 'skipped' })
         return
       }
       run.directoryCurrent = directoryCurrent
-      run.ticket = note.id
-      run.issued = note.id
+      run.ticket = run.issued = note.id
+      run.issuedEpoch = cycle
       message = '已请求子代理安全收尾，等待原生结算'
       return note
     } finally { run.busy = false }
@@ -215,7 +237,7 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
     const from = item?.source
     if (closed || !['agent-message', 'subagent-settled'].includes(from?.kind)) return
     const r = runs.get(from.senderSessionId)
-    if (!r?.issued || agent !== r.parent || !r.accepted || !id(item.id)) return
+    if (!r?.issued || r.issuedEpoch !== active() || agent !== r.parent || !r.accepted || !id(item.id)) return
     if (from.kind === 'agent-message') {
       if (hasSummary(item.content, r.ticket)) r.report = true
     } else {
@@ -235,19 +257,21 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
     if (row?.state !== 'pending' || row.epoch !== digest(info.runId)) return
     // 三版 end 都在清退且尝试向父投递后发布，不等于投递成功、更不代表后台作业已停。
     void record(r.key, { ...row, state: 'released' })
+    const cycle = active()
+    if (!cycle || r.issuedEpoch !== cycle) return
     message = r.completed && info.stopReason === 'completed' ? '子代理已完成本次收尾' : manual
     if (!r.issued || !r.receipt || !parentLive(ctx, r)) return
     const confirmed = !r.foreign && r.completed && info.stopReason === 'completed' && r.hasReport &&
       hasSummary(info.lastAssistantMessage, row.ticket)
-    let inbox = receipts.get(r.parent)
-    if (!inbox) receipts.set(r.parent, inbox = new Map())
+    let inbox = cycle.receipts.get(r.parent)
+    if (!inbox) cycle.receipts.set(r.parent, inbox = new Map())
     inbox.set(r.receipt, { info: r.info, parent: r.parent, source: r.source, ticket: row.ticket,
       directoryCurrent: r.directoryCurrent, confirmed })
     if (confirmed) message = '已匹配子代理结算和原父收件，等待原父复核'
   }
 
-  function reviews(agent, messages) {
-    const inbox = receipts.get(agent)
+  function reviews(agent, messages, cycle) {
+    const inbox = cycle.receipts.get(agent)
     if (!inbox?.size) return []
     const notes = []
     for (const item of messages) {
@@ -266,18 +290,30 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
 
   // 只随已有的、通过宿主准入的模型步骤加入上下文。不改变 reject，也不重启已结束的轮次。
   async function beforeStep(payload, next) {
-    const decision = await next()
-    if (!on() || broken || decision?.kind !== 'enter' || !Array.isArray(decision.messages) || payload.signal?.aborted) return decision
+    const cycle = active()
+    let decision = await next()
+    if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
+    const clean = () => {
+      const messages = stripChildNotices(decision.messages, sessions)
+      if (messages !== decision.messages) decision = { ...decision, messages }
+    }
+    clean()
+    const { agent } = payload
+    const valid = () => cycle && active() === cycle && !broken && !payload.signal?.aborted && !resuming?.has(agent)
+    if (!valid()) return decision
     try {
-      const { agent } = payload
       const run = runs.get(agent.id)
-      const notes = reviews(agent, decision.messages)
+      const notes = reviews(agent, decision.messages, cycle)
       if (run && run.child === agent) {
-        const note = await prepare(run, payload, decision)
-        if (note && current(run) && on() && !payload.signal?.aborted) notes.push(note)
+        const note = await prepare(run, payload, decision, cycle)
+        if (note && current(run)) notes.push(note)
       }
-      if (notes.length) return { ...decision, messages: [...decision.messages, ...notes] }
-    } catch { message = manual }
+      if (valid() && notes.length) {
+        for (const note of notes) cycle.ids.add(note.id)
+        return { ...decision, messages: [...decision.messages, ...notes] }
+      }
+    } catch { if (valid()) message = manual }
+    clean()
     return decision
   }
 
@@ -330,6 +366,7 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
   function status() {
     const pending = [...claims.values()].some(row => row.state === 'pending')
     if (!on()) return { message: pending ? '子代理移植已关闭，仍有在途收尾待核实' : '子代理移植已关闭' }
+    if (!active()) return { message: '子代理移植已开启，当前模式不发送子代理限额提示' + (pending ? '，仍有在途票据待结算' : '') }
     if (broken) return { message: missing }
     if (pending && !runs.size) return { message: invalid }
     return { message }
@@ -350,5 +387,5 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
       }
     }
   }
-  return { guard, status, move }
+  return { guard, status, move, resetNotices }
 }

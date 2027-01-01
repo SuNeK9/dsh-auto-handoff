@@ -88,7 +88,7 @@ const handoffTool = { name: 'dsh_handoff', description: '实际操作老Mon会�
   parameters: object({ sessionId, action: { type: 'string', enum: ['manual', 'retry', 'status', 'continue', 'cancel', 'setAuto'] }, enabled: { type: 'boolean' } }, ['action']) }
 const settingsTool = { name: 'mon_settings', description: '查询老Mon模块设置。修改时传 patch，值可为开关、提示词，或正整数步数合格线（minimumSteps）、用户轮数至少（minimumTurns）、步数交接线（handoffStepLimit）与上下文触发交接线（tokenLimit）。自动续接的步数与上下文则分别用 automation.stepLimit 和 automation.tokenLimit。禁止压缩用 nativeCompactionBlocked（默认 true），关闭后按独立正整数 nativeCompactionThreshold 判断，沿用设置面板保存流程。',
   parameters: object({ patch: string('要更新的字段组成的 JSON 对象字符串。不填只查询。') }) }
-const deleteTool = { name: 'mon_delete_session', description: '按主人的明确要求，使用老Mon的删除会话功能永久删除该会话。', parameters: object({ sessionId }) }
+const deleteTool = { name: 'mon_delete_session', description: '按主人的明确要求，使用老Mon的删除会话功能永久删除该会话及其所属子代理和多级后代历史，0.4 还包括关联侧聊。', parameters: object({ sessionId }) }
 const nameOf = d => `${d.namespace}/${d.method}`
 function describe(d) {
   let input = d.input?.({ strict: true })?.jsonSchema ?? d.input?.()?.jsonSchema

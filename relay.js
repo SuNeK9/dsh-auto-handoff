@@ -953,11 +953,13 @@ export class Relay {
     this.cleanupTimers.delete(id)
     clearTimeout(this.timers.get(id))
     this.timers.delete(id)
+    const persistOwnership = this.sessions.ownership?.forget?.(id, this.records.get(id))
     const job = this.records.delete(id)
-    if (!job && !this.monitorPrefs.has(id) && !this.monitorPending.has(id)) return
+    if (!job && !persistOwnership && !this.monitorPrefs.has(id) && !this.monitorPending.has(id)) return
     // 宿主已确认删除。先等在途开关写入结算，再判断是否有偏好需要删除。
     const remove = this.writes.then(async () => {
       try {
+        if (persistOwnership) await persistOwnership(this.unit)
         if (job) await this.unit.deleteRecord('jobs', id)
       } finally {
         if (this.monitorPrefs.has(id)) {

@@ -185,7 +185,10 @@ export async function openSettings(ctx, runtime, { tokenLimit = 240000, handoffS
       if (changed.includes('manualDelete') && !next.values.manualDelete) await runtime.reservations?.clear()
       live = { ...next.values }
       const reset = changedMode || nextHandoffSteps !== state.handoffStepLimit || nextTokenLimit !== state.tokenLimit
+      const switched = changedMode && requested.mode !== automation().mode
       state = next
+      if (switched || changed.includes('children')) children?.resetNotices?.()
+      if (switched) relay?.sessions?.resetNudges?.()
       // 只发布已提交的主会话交接线，不联动子代理模块。
       if (relay?.config) Object.assign(relay.config, { tokenLimit: nextTokenLimit, handoffStepLimit: nextHandoffSteps })
       if (reset) runtime.resetMonitor?.()

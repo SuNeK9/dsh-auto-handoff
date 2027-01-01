@@ -1,4 +1,5 @@
-import { marker, summarize } from './summary.js'
+import { summarize } from './summary.js'
+import { checkpointId } from '../swarm/stats.js'
 import { matchesModel } from '../astra/images.js'
 import { compactionFor, wrapMethod } from '../lite/compact.js'
 
@@ -18,14 +19,6 @@ export async function resumeModels(llm) {
       .map(row => ({ provider, model: row.id, name: row.name || row.id }))
   }))
   return lists.flatMap(row => row.status === 'fulfilled' ? row.value : [])
-}
-
-function checkpointId(e) {
-  if (e.type !== 'user/message' || e.surfaceOp?.op !== 'replace') return
-  const { source, content } = e.data
-  if (source?.kind === 'compact-checkpoint' && source.sourceCommandId === undefined &&
-      typeof source.compactionId === 'string' && source.compactionId &&
-      content?.some(block => block.type === 'text' && block.text === marker)) return source.compactionId
 }
 
 // 聊天窗口可能仅加载最后一页，不能用可见行数编号。冷历史按宿主快照顺序读，不激活会话。
@@ -189,14 +182,15 @@ export function installResume(ctx, sessions, relay, settings, resume) {
     signal.throwIfAborted()
     if (state.segment) outgoing.set(session, { ...route, segment: state.segment })
     if (!valid()) return next()
+    const pending = sessions.staleNotice ? messages.filter(m => !sessions.staleNotice(m)) : messages
     const engine = compactionFor(ctx, agent)
     if (!compatible(engine)) {
-      report({ steps: state.steps, tokens: contextTokens(ctx, session, messages) }, 'error', '当前会话预设没有兼容的压缩引擎')
+      report({ steps: state.steps, tokens: contextTokens(ctx, session, pending) }, 'error', '当前会话预设没有兼容的压缩引擎')
       return next()
     }
     resume.active.add(agent)
     try {
-      const tokens = contextTokens(ctx, session, messages)
+      const tokens = contextTokens(ctx, session, pending)
       const { steps, totalSteps, turns } = state
       const nodes = session.surface.nodes
       const due = tokens >= config.tokenLimit || steps >= config.stepLimit ||

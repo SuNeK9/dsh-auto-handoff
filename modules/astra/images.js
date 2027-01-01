@@ -204,8 +204,8 @@ export function installAstraImages(ctx, sessions, projectPrompts) {
     const llm = typeof this?.stream === 'function' ? this : ctx.get('llm')
     async function* send() {
       options.signal?.throwIfAborted()
-      const messages = projected ? await projected() : options.messages
       const astra = (needsPhoto || wireName) && await matchesModel(llm, sessions, options, modelAllowsAuto)
+      const messages = projected ? await projected() : options.messages
       if (!astra && messages === options.messages) return yield* next()
       // Cordis 的 next() 不接收替换参数。只派发投影后的请求，不再派发原请求；
       // 重入时走上面的快速分支，正常经过宿主中间件。对命中模型策略的会话将官方 read_image

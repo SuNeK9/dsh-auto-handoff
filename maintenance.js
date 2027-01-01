@@ -126,55 +126,88 @@ async function detachLocal(ctx, id) {
   return [id]
 }
 
-// Desktop 0.2 / NEXT 0.3：手动删除先释放当前实例；自动清理和旧预约只处理冷日志。
-async function deleteLocal(ctx, relay, id, verify) {
-  const p = ctx.sessionPersistence
-  if (!verify) await releaseLocal(ctx, id)
-  const selected = await localLog(p, id, !verify)
-  if (!selected) return detachLocal(ctx, id)
+// 0.2/0.3：先锁住整组日志，再自下而上删除。任一写锁冲突时不提前删掉其它成员。
+async function lockLocal(p, id, leases, allowMissing) {
+  const selected = await localLog(p, id, allowMissing)
+  if (!selected) return { id }
   const dir = dirname(selected.sourcePath)
-  const lease = await p.acquireLease(id, undefined, dir)
-  try {
-    const logs = (await readdir(dir, { withFileTypes: true })).filter(f => generation.test(f.name))
-    const main = basename(selected.sourcePath)
-    if (!logs.some(f => f.name === main) || logs.some(f => !f.isFile())) throw new Error('会话日志类型不匹配')
-    if (verify) {
-      const before = await p.stat(id)
-      if (before?.header?.id !== id || before.header.origin === 'subagent' || !await verify(before, selected.sourcePath, logs)) return null
-      requireIdle(ctx, relay, id)
-      if (held(ctx, id) || !verify.commit()) return null
-    } else checkRunning(ctx, id)
-    for (const f of logs) if (f.name !== main) await unlink(join(dir, f.name))
-    await unlink(join(dir, main))
-    return await detachLocal(ctx, id)
-  } finally { await lease.release() }
+  leases.push(await p.acquireLease(id, undefined, dir))
+  const logs = (await readdir(dir, { withFileTypes: true })).filter(f => generation.test(f.name))
+  const main = basename(selected.sourcePath)
+  if (!logs.some(f => f.name === main) || logs.some(f => !f.isFile())) throw new Error('会话日志类型不匹配')
+  return { id, dir, main, logs, sourcePath: selected.sourcePath }
 }
 
-// 0.4 的原生删除包含子代理和侧聊，只核对会一并删除的运行实例，不把普通分支算进去。
-function manualTargets(ctx, id) {
-  const ids = new Set([id])
-  if (typeof ctx.workspaceRegistry.deleteSession === 'function') {
-    const sessions = ctx.sessions.list()
-    for (const parent of ids) for (const s of sessions) {
-      if (s.header.parentSession === parent && ['side', 'subagent'].includes(s.header.origin)) ids.add(s.id)
+async function deleteLocal(ctx, relay, id, verify, targets = new Set([id])) {
+  const p = ctx.sessionPersistence, leases = [], plans = []
+  try {
+    for (const sid of targets) plans.push(await lockLocal(p, sid, leases, !verify))
+    if (verify) {
+      // 同链自动清理和旧预约始终只验证、删除原先授权的单条主会话。
+      const before = await p.stat(id)
+      if (before?.header?.id !== id || before.header.origin === 'subagent' || !await verify(before, plans[0].sourcePath, plans[0].logs)) return null
+      requireIdle(ctx, relay, id)
+      if (held(ctx, id) || !verify.commit()) return null
+    } else for (const sid of targets) checkRunning(ctx, sid)
+    for (const plan of plans.reverse()) {
+      if (plan.logs) {
+        for (const f of plan.logs) if (f.name !== plan.main) await unlink(join(plan.dir, f.name))
+        await unlink(plan.sourcePath)
+      }
+      await detachLocal(ctx, plan.id)
     }
+    return [...targets]
+  } finally { await Promise.all(leases.map(lease => lease.release())) }
+}
+
+// 旧端从冷热头还原子代理树。0.4 由宿主枚举，只有运行中后代可能隔着冷父时才补查冷记录。
+async function manualTargets(ctx, relay, id, native) {
+  const headers = new Map(), children = new Map(), ids = new Set([id])
+  const live = () => ctx.sessions.list?.() ?? []
+  const member = h => h.origin === 'subagent' || native && h.origin === 'side'
+  if (!native || live().some(s => member(s.header) && ctx.agents.get(s.id ?? s.header.id)?.status === 'running')) {
+    for (const { header } of await ctx.sessionPersistence.list?.() ?? []) headers.set(header.id, header)
   }
+  for (const s of live()) headers.set(s.id ?? s.header.id, s.header)
+  for (const [sid, raw] of headers) {
+    const h = relay.sessions?.ownership?.headerOf?.(raw) ?? raw
+    if (!member(h)) continue
+    if (!children.has(h.parentSession)) children.set(h.parentSession, [])
+    children.get(h.parentSession).push(sid)
+  }
+  for (const parent of ids) for (const child of children.get(parent) ?? []) ids.add(child)
   for (const sid of ids) checkRunning(ctx, sid)
-  return ids
+  return { ids, direct: children.get(id) ?? [] }
 }
 
 async function removeManual(ctx, relay, id) {
-  const targets = manualTargets(ctx, id)
+  const registry = ctx.workspaceRegistry, native = typeof registry.deleteSession === 'function'
+  checkRunning(ctx, id)
+  let targets = await manualTargets(ctx, relay, id, native)
   const stops = []
   for (const job of relay.records?.values() ?? []) {
-    if (targets.has(job.sessionId) || targets.has(job.targetId)) stops.push(relay.cancel(job.sessionId))
+    if (targets.ids.has(job.sessionId) || targets.ids.has(job.targetId)) {
+      const stop = relay.cancel(job.sessionId)
+      if (stop) stops.push(stop)
+    }
   }
   if (stops.length) {
     await Promise.all(stops)
-    manualTargets(ctx, id)
+    targets = await manualTargets(ctx, relay, id, native)
   }
-  const registry = ctx.workspaceRegistry
-  return typeof registry.deleteSession === 'function' ? registry.deleteSession(id) : deleteLocal(ctx, relay, id)
+  if (native) return registry.deleteSession(id)
+  // 子代理由宿主管理器持有执行句柄；先让它释放空闲树及写锁，再注销普通会话实例。
+  const { ids, direct } = targets, parent = ctx.agents.get(id)
+  if (parent && direct.length) {
+    const runtime = service(ctx, 'subagents')
+    if (runtime?.drainChildren) await runtime.drainChildren(parent, direct)
+    else await runtime?.drainDescendants?.([parent])
+  }
+  for (const sid of [...ids].reverse()) {
+    checkRunning(ctx, sid)
+    await releaseLocal(ctx, sid)
+  }
+  return deleteLocal(ctx, relay, id, undefined, ids)
 }
 
 async function removeVerified(ctx, relay, id, verify) {
@@ -192,7 +225,7 @@ async function removeVerified(ctx, relay, id, verify) {
   if (verify.legacyOnly) return null
   const headers = await ctx.sessionPersistence.list()
   if (ctx.sessions.list().some(s => s.header.parentSession === id) || !headers.some(s => s.header.id === id) ||
-      headers.some(s => s.header.parentSession === id)) {
+      headers.some(({ header }) => header.parentSession === id || relay.sessions?.ownership?.headerOf?.(header)?.parentSession === id)) {
     verify.reject('cascade')
     return null
   }

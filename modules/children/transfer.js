@@ -3,7 +3,7 @@ import { ownStats, observedStats } from '../swarm/stats.js'
 import { meetsMinimum, requiredTurns } from '../swarm/index.js'
 
 // 0.2–0.4 没有 reparent API。创建头和父目录事件是不可逆的历史，不能改写归档。
-// 当前归属存在已接收的主交接票据里；运行中直接换 Activation 的父、树根和容量槽，
+// 当前归属由已接收的交接票据或旧主删除时转存的移植边证明；运行中更新父、树根和容量槽，
 // 冷恢复、历史地址、名称解析与 list_agents 共同使用同一份有效父子关系。
 const keys = ['sessionStats', 'subagentTiming', 'inbox', 'goal']
 const mailboxEmpty = inbox => !inbox || ['next-step','next-turn'].every(k => inbox[k]?.length === 0)
@@ -32,23 +32,55 @@ function wrap(obj, key, factory, dispose) {
   })
 }
 
-export function installOwnership(ctx, relay, minimumTurns) {
+export function installOwnership(ctx, relay, minimumTurns, transfers = {}) {
   const owners = new Map(), incoming = new Map(), leaving = new Map(), disposers = []
   const wrapped = new WeakSet()
-  function remember(job) {
-    const { targetId, migration } = job
-    if (!migration || !id(targetId) || !Array.isArray(migration.children)) return
+  function assign(link) {
+    if (!id(link?.id) || !id(link.parent) || !Array.isArray(link.parents) || !link.parents.length) return
+    const was = owners.get(link.id)
+    if (was && was.parents.length >= link.parents.length) return
+    if (was) incoming.get(was.parent).delete(link.id)
+    owners.set(link.id, link)
+    if (!incoming.has(link.parent)) incoming.set(link.parent, new Map())
+    incoming.get(link.parent).set(link.id, link)
+  }
+  function remember({ sessionId, targetId, migration }) {
+    if (!Array.isArray(migration?.children)) return
     for (const link of migration.children) {
-      if (!id(link.id) || !link.parents.includes(job.sessionId)) continue
-      const was = owners.get(link.id)
-      if (was && was.parents.length >= link.parents.length) continue
-      const current = { ...link, parent: targetId, parentAt: migration.targetAt }
-      owners.set(link.id, current)
-      if (!incoming.has(targetId)) incoming.set(targetId, new Map())
-      incoming.get(targetId).set(link.id, current)
+      if (link.parents.includes(sessionId)) assign({ ...link, parent: targetId, parentAt: migration.targetAt })
     }
   }
+  for (const link of Object.values(transfers)) assign(link)
   for (const job of relay.records.values()) if (job.phase === 'done' || job.transferred) remember(job)
+
+  // 删除旧主会一并撤掉它的交接票据。仅保留仍由这张票据证明的最新一跳，
+  // 不复制交接正文、目录或开关；再移交时，较长的 parents 链仍然优先。
+  function forget(sid, job) {
+    const keep = []
+    for (const child of job?.migration?.children ?? []) {
+      const link = owners.get(child.id)
+      if (link?.parents.at(-1) === sid && link.parent === job.targetId) keep.push(link)
+    }
+    const deleted = owners.get(sid)
+    if (!deleted && !keep.length) return
+    const writes = []
+    if (deleted) {
+      owners.delete(sid)
+      incoming.get(deleted.parent).delete(sid)
+      // 先删新主时，旧主票据可能还在，重启后不能从它们复活已删成员。
+      for (const source of deleted.parents) {
+        const prior = relay.records.get(source), rows = prior?.migration?.children
+        if (!rows?.some(row => row.id === sid && row.createdAt === deleted.createdAt)) continue
+        prior.migration = { ...prior.migration, children: rows.filter(row => row.id !== sid) }
+        writes.push(relay.save(prior))
+      }
+    }
+    return async unit => {
+      await Promise.all(writes)
+      for (const link of keep) await unit.putRecord('transfers', link.id, link)
+      if (deleted) await unit.deleteRecord('transfers', sid)
+    }
+  }
 
   function headerOf(header) {
     const link = owners.get(header?.id)
@@ -116,6 +148,14 @@ export function installOwnership(ctx, relay, minimumTurns) {
       const list = await original.apply(this, args)
       return list.map(row => { const header = headerOf(row.header); return header === row.header ? row : { ...row, header } })
     })
+    // 0.4 原生级联会把落盘头和驻留头同时加入删除树。只投影工作区读到的父关系，
+    // 否则已移植的子代理仍会同时命中旧主。删除及写锁仍由原生 deleteSession 处理。
+    const registry = service(ctx, 'workspaceRegistry')
+    if (typeof registry?.deleteSession === 'function') {
+      hook(registry, 'listStoredHeaders', original => async function (...args) {
+        return (await original.apply(this, args)).map(headerOf)
+      })
+    }
     // 0.2 的 api-session.list 对驻留和冷会话分别走两个服务的 cachedSnapshot。
     const projectRead = original => function (s, ...args) {
       return project(s?.header ?? s, original.call(this, s, ...args))
@@ -237,5 +277,5 @@ export function installOwnership(ctx, relay, minimumTurns) {
     const members = migration?.children.map(row => row.id).join('、')
     return members ? '\n子代理移植：原分工已随原编号转入本会话：' + members + '。工作自动延续，无需重复委派。' : ''
   }
-  return { begin, prepare, commit, headerOf, notice }
+  return { begin, prepare, commit, headerOf, notice, forget }
 }

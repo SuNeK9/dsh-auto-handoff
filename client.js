@@ -23,6 +23,12 @@ window.__ModuleLoader__.load({
 
     const defaultSteps = 16;
     const earlyCount = (steps, minimum = defaultSteps) => Number.isSafeInteger(steps) && steps >= 0 && steps <= minimum;
+    const usesSegments = modules => modules.getSnapshot().automation?.mode === 'resume';
+    function activityOf(snapshot, id) {
+      const p = snapshot?.projectionsBySession?.[id];
+      if (p?.error || p?.state === 'error') return;
+      return p?.values?.monActivity ?? snapshot?.byId?.[id]?.projectionValues?.monActivity;
+    }
     const outdated = '插件后台版本过旧，请更新并完全重启 DSH';
     function handoffError(state) {
       const error = state?.error;
@@ -58,7 +64,7 @@ window.__ModuleLoader__.load({
       } catch { /* 存储不可用时保守地启用新身份。 */ }
     }
 
-    function observe(ctx, sessionId, publish, resume, modules) {
+    function observe(ctx, sessionId, publish, resume, modules, signals) {
       let minimum = modules?.getSnapshot().minimumSteps;
       let mode = modules?.getSnapshot().automation?.mode, available = modules?.getSnapshot().resumeAvailable;
       let syncingMode = false;
@@ -88,6 +94,16 @@ window.__ModuleLoader__.load({
       const retention = ctx.sessions.retainInfo(sessionId);
       let live = true;
       let state, pending, timer, failure, autoError;
+      // 订阅宿主已有的投影；跨过合格线或同一步写入续接时，不等下次状态轮询才切换窗口颜色。
+      const list = ctx.sessions.list;
+      const activity = () => activityOf(list?.getSnapshot?.(), sessionId);
+      let projected = activity();
+      const stopActivity = list?.subscribe?.(() => {
+        const next = activity();
+        if (next?.segmentSteps === projected?.segmentSteps && next?.ownSteps === projected?.ownSteps) return;
+        projected = next;
+        if (live && state && resumeMode()) update();
+      });
 
       function current() {
         return live && retention.getSnapshot().retainedBy.mainView > 0
@@ -137,9 +153,14 @@ window.__ModuleLoader__.load({
           const id = state?.id;
           controls.push({ action, label, title, run: allowed(action) ? () => id === state?.id && run(action) : undefined });
         };
-        // 续接窗口只看最近一次成功续接以来的步数；旧后台没有分段读数时仍用会话步数。
+        // 投影与状态响应可能交错：累计较大者更新；同一步刚续接时，本段较小者更新。
         const progress = resumeMode() ? state?.resumeProgress : undefined;
-        const windowSteps = progress ? progress.steps : state?.steps;
+        if (progress && projected?.segmentSteps === undefined) signals.remember(sessionId, progress);
+        const listed = resumeMode() ? signals.segment(sessionId, projected) : undefined;
+        const fromList = Number.isSafeInteger(listed) &&
+          (!progress || projected.ownSteps > progress.totalSteps ||
+            (projected.ownSteps === progress.totalSteps && listed < progress.steps));
+        const windowSteps = fromList ? listed : progress ? progress.steps : state?.steps;
         const earlySteps = (state?.autoModel === true || state?.autoEligible === true || state?.resuming === true) && earlyCount(windowSteps, minimum);
         const projectionOnly = state?.projectionOnly === true && !progress;
         if (resumeMode()) {
@@ -152,7 +173,7 @@ window.__ModuleLoader__.load({
           const action = problem ? 'status' : 'setAuto';
           const revision = state?.autoRevision;
           const error = problem ? `${problem} · 点击「自动续接」刷新` : '';
-          const counts = progress ? ` · 本段 ${progress.steps}/${progress.stepLimit} 步，累计 ${progress.turns} 轮 ${progress.totalSteps} 步` : '';
+          const counts = progress ? ` · 本段 ${windowSteps}/${progress.stepLimit} 步，累计 ${progress.turns} 轮 ${fromList ? projected.ownSteps : progress.totalSteps} 步` : '';
           const hint = refreshing ? '正在刷新本会话自动续接设置'
             : problem ? error : loading ? '正在读取本会话自动续接设置'
             : saving ? '正在保存本会话自动续接设置'
@@ -321,6 +342,7 @@ window.__ModuleLoader__.load({
       return () => {
         live = false;
         stopRule?.();
+        stopActivity?.();
         clearTimeout(timer);
         pending?.controller.abort();
         window.removeEventListener('focus', refresh);
@@ -334,6 +356,14 @@ window.__ModuleLoader__.load({
     const frameShape = `border-radius:19px;
       @supports (corner-shape:superellipse(1.45)) { border-radius:26px; corner-shape:superellipse(1.45); }`;
     const windowStyle = `
+      .mon-child-wave { position:fixed; inset:0; z-index:2147483647; pointer-events:none; user-select:none;
+        overflow:clip; ${frameShape}
+        box-shadow:inset 0 0 0 3px #238bff,inset 0 0 14px 3px #198bff9e,inset 0 0 28px 5px #176bff36; }
+      [data-sidebar-chat]:has(> .mon-child-wave) { position:relative; }
+      [data-sidebar-chat] > .mon-child-wave { position:absolute; border-radius:13px; z-index:25; }
+      .mon-child-wave svg { width:100%; height:100%; display:block; fill:none; stroke-linejoin:round; }
+      .mon-child-wave path { stroke:#197bff; stroke-width:1.6; fill:#258eff31; }
+      .mon-child-wave path + path { stroke:#64dcff; stroke-width:1.2; fill:#1c9dff36; }
       .mon-resume-line {
         --mon-jade: #10b978;
         color: color-mix(in srgb, var(--mon-jade) 60%, var(--dsw-alias-label-primary, CanvasText));
@@ -496,10 +526,29 @@ window.__ModuleLoader__.load({
       .dsh-auto-handoff[data-auto] { --ah-period:2s; }
       .dsh-auto-handoff[data-auto=false] { --ah-glow:#ef385c; }
       .dsh-auto-handoff[data-auto=true] { --ah-glow:#09d897; }
+      .mon-continue { --mon-source:#248aff; display:inline-flex; align-items:center; justify-content:center;
+        flex:none; gap:3px; height:28px; padding:0 9px 0 7px; box-sizing:border-box; border:1px solid #488ff454;
+        border-radius:var(--dsw-radius-sm,8px); background-color:#428eff14; color:var(--dsw-alias-label-primary,inherit);
+        font:500 13px/20px var(--dsw-font-family,system-ui); white-space:nowrap; cursor:pointer;
+        transition:background-color .15s,box-shadow .15s; }
+      .mon-continue svg { color:var(--mon-source); }
+      .mon-continue:hover:not(:disabled) { background-color:#428eff2b; box-shadow:0 2px 9px #3687ff33; }
+      .mon-continue:active:not(:disabled), .mon-continue[aria-busy=true] { background-color:#428eff44; }
+      .mon-continue:focus-visible { outline:2px solid var(--mon-source); outline-offset:2px; }
+      .mon-continue:disabled { opacity:.55; cursor:default; }
+      .mon-continue[aria-busy=true] { cursor:progress; }
+      .mon-continue[data-failed] { border-color:#ef385c; }
+      @container (width <= 460px) { .mon-continue { padding-inline:6px; } .mon-continue svg { display:none; } }
       .mon-light-map { display:none; }
       @media (forced-colors: none) {
-        .dsh-auto-handoff button, :is(button,[role=button]):has(> .mon-light-map[data-static]) { position:relative; }
-        .dsh-auto-handoff button, :is(button,[role=button]):has(> .mon-light-map) { isolation:isolate; }
+        .dsh-auto-handoff button, :is(button,[role=button],[data-composer-stat]>span):has(> .mon-light-map[data-static]) { position:relative; }
+        .dsh-auto-handoff button, :is(button,[role=button],[data-composer-stat]>span):has(> .mon-light-map) { isolation:isolate; }
+        /* 玻璃层只在收光面内绘制。内沿、斜高光和底部折射不修改宿主尺寸或焦点环。 */
+        .mon-light-map { backdrop-filter:blur(7px) saturate(145%);
+          box-shadow:inset 0 1px 0 #ffffff8f,inset 0 -1px 0 #203f682f,inset 0 0 0 1px #789bc235,
+            inset 0 -4px 7px #6486be12; }
+        .mon-light-map > .mon-glass { z-index:1; background:linear-gradient(158deg,#fff4,transparent 39%),
+          linear-gradient(174deg,#ffffff28 1%,#ffffff0d 43%,transparent 47%,#7196ce0c 73%,#e4f6ff36); }
         /* 插槽首绘尚未量到方位时，用柔光兜底，映射层就绪后不重复叠加。 */
         .dsh-auto-handoff[data-auto]:not(:has(.mon-light-map)) button.ah-start::before {
           content:''; position:absolute; inset:0; border-radius:inherit; z-index:-1; pointer-events:none;
@@ -517,6 +566,8 @@ window.__ModuleLoader__.load({
         .mon-light-map[data-frame]::after { content:''; background-image:var(--mon-rim); --ah-peak:1;
           animation:mon-breathe var(--ah-period) linear infinite; }
         .mon-light-map[data-frame=red]::after { animation:mon-ref-pulse 1s ease-in-out infinite; }
+        .mon-light-map[data-frame=blue]::after { animation:mon-ref-sea 3.4s ease-in-out infinite; }
+        @keyframes mon-ref-sea { 0%,100% { opacity:.38; } 50% { opacity:1; } }
         .mon-light-map > .mon-ref-row[data-tone=red] { animation:mon-ref-pulse 2s ease-in-out infinite; }
         /* 轨道用按钮本地坐标表示，同一个头部和尾焰按真实窗口位置掠过每颗按钮。 */
         .mon-light-map > .mon-ref-comet { inset:0 auto auto 0; width:310px; height:196px; border-radius:0;
@@ -536,7 +587,7 @@ window.__ModuleLoader__.load({
       @keyframes mon-echo { from { opacity:var(--ah-peak); } to { opacity:0; } }
       @media (prefers-reduced-motion:reduce) {
         .mon-light-map { --ah-period:4s; }
-        .mon-light-map > .mon-ref-comet { animation-duration:8.4s; }
+        .mon-light-map[data-frame=blue]::after { animation-duration:6.8s; }
         .mon-light-map > .mon-ref-bits { animation-duration:7.2s; }
       }
       .dsh-auto-handoff button.ah-auto { --ah-fill:#c32e42;
@@ -662,7 +713,7 @@ window.__ModuleLoader__.load({
       const sidebar = target === 'sidebar';
       const title = { sidebar: '显示侧栏绿框', handoff: '显示交接绿框', resume: '显示续接绿框' }[target];
       const hint = sidebar
-        ? `为累计满 ${minimum + 1} 步的 6.3 Astra 或 gemini-4-neon-high 会话显示常亮绿框。关闭不影响侧栏红框或自动模式。`
+        ? `自动续接看本段步数，其他模式看累计步数。6.3 Astra 或 gemini-4-neon-high 会话从第 ${minimum + 1} 步起显示常亮绿框。关闭不影响侧栏红框或自动模式。`
         : target === 'resume'
         ? `每次续接后，本段 0–${minimum} 步始终显示红框。第 ${minimum + 1} 步起，本会话开启自动续接时显示窗口绿框。隐藏绿框不影响续接或红框。`
         : `仅控制当前窗口的自动交接绿光。6.3 Astra 或 gemini-4-neon-high 累计 0–${minimum} 步时始终显示红光。`;
@@ -686,7 +737,8 @@ window.__ModuleLoader__.load({
         document.querySelectorAll('.dsh-auto-handoff[data-auto]').forEach(alignButtons);
         refreshReflections();
       }
-      glowClock = { start: 0, rate: motion.matches ? .5 : 1,
+      const rate = motion.matches ? .5 : 1;
+      glowClock = { start: 0, rate, orbitStart: 0, orbitRate: rate,
         dispose: () => motion.removeEventListener('change', changeRate) };
       motion.addEventListener('change', changeRate);
       return glowClock;
@@ -759,7 +811,7 @@ window.__ModuleLoader__.load({
         // 红框与侧栏用文档原点，恢复绿框时追上按钮，不重启流星。
         breathing.effect.setKeyframes(early ? redPulse : greenPulse);
         breathing.effect.updateTiming({ duration: early ? 1000 : 2000 });
-        alignPulse();
+        align();
         const mist = lightTexture(early ? 'mist-red' : 'mist');
         if (mist) frame.style.setProperty('--ah-mist', mist);
         else frame.style.removeProperty('--ah-mist');
@@ -801,10 +853,17 @@ window.__ModuleLoader__.load({
         breathing.startTime = early ? 0 : clock().start;
       }
       function align() {
-        const { start, rate } = clock();
+        const timeline = clock();
+        // 仅红框流星提速 25%（3.36 秒/圈）。所有尾片及玻璃上的倒影共用轨道时钟。
+        const rate = timeline.rate * (early ? 1.25 : 1);
+        if (timeline.orbitRate !== rate) {
+          const now = document.timeline.currentTime ?? performance.now();
+          timeline.orbitStart = now - (now - timeline.orbitStart) * timeline.orbitRate / rate;
+          timeline.orbitRate = rate;
+        }
         for (const a of effects) {
           if (a === breathing) alignPulse();
-          else { a.playbackRate = rate; a.startTime = start; }
+          else { a.playbackRate = rate; a.startTime = timeline.orbitStart; }
         }
       }
       align();
@@ -954,16 +1013,16 @@ window.__ModuleLoader__.load({
         reflectionPart(map, 'mon-ref-bits', false);
         return;
       }
-      const { r, border } = target, { box, red } = frame;
+      const { r, border } = target, { box, red, blue } = frame;
       const edges = [r.top - box.top, box.right - r.right, box.bottom - r.bottom, r.left - box.left];
       const closest = Math.min(...edges), side = edges.indexOf(closest);
-      const color = red ? '#ff304c' : '#00d98c';
-      map.dataset.frame = red ? 'red' : 'green';
+      const color = blue ? '#299cff' : red ? '#ff304c' : '#00d98c';
+      map.dataset.frame = blue ? 'blue' : red ? 'red' : 'green';
       map.style.setProperty('--mon-rim', edges.map((gap, i) => {
         const weight = .21 / (1 + (gap / 96) ** 2);
         return `linear-gradient(${[180,270,0,90][i]}deg,${tint(color, weight)},transparent 92%)`;
       }).join(','));
-      if (reflectionPart(map, 'mon-ref-comet', closest < 106)) {
+      if (reflectionPart(map, 'mon-ref-comet', !blue && closest < 106)) {
         map.style.setProperty('--mon-orbit', `inset(${edges.map((gap, i) => `${6 - gap - border[i]}px`).join(' ')} round 14px)`);
         map.style.setProperty('--mon-core', red ? '#ffadbfad' : '#adffdaad');
         map.style.setProperty('--mon-mist', red ? '#ff204467' : '#00eb9667');
@@ -987,7 +1046,11 @@ window.__ModuleLoader__.load({
       return strip?.start;
     }
 
-    function frameLights() {
+    function frameLights(root) {
+      const sidebar = root.closest('[data-sidebar-chat]');
+      const wave = (sidebar ?? document.body).querySelector(':scope > .mon-child-wave');
+      if (wave) return { box: wave.getBoundingClientRect(), blue: true, strips: [] };
+      if (sidebar) return;
       const frame = glowFrame?.frame;
       if (!frame?.isConnected || !glowClients.size) return;
       const strips = Array.from(frame.querySelectorAll('.mon-bit-edge'), edge => {
@@ -997,28 +1060,30 @@ window.__ModuleLoader__.load({
       return { box: frame.getBoundingClientRect(), red: frame.hasAttribute('data-early'), strips,
         tile: frame.style.getPropertyValue('--ah-bits-0') };
     }
-    const lightControls = 'button,[role=button],select,[role=combobox],progress,[role=progressbar],[role=meter]';
-    function controlLight(node, group) {
+    const lightSurfaces = 'button,[role=button],[data-composer-stat]>span:not(.mon-light-map)';
+    const lightControls = `${lightSurfaces},select,[role=combobox],progress,[role=progressbar],[role=meter]`;
+    function controlLight(node) {
       const css = getComputedStyle(node), box = lightBox(node, css);
       if (!box || Number(css.opacity) === 0) return;
-      const local = group.contains(node), auto = local && node.classList.contains('ah-auto');
-      const hot = node.matches(':hover,:focus-visible,:active,[aria-pressed=true]:not(.ah-auto),[aria-expanded=true]');
+      const quick = node.classList.contains('mon-continue');
+      const local = quick || !!node.closest('.dsh-auto-handoff'), auto = local && node.classList.contains('ah-auto');
+      const hot = node.matches(':hover,:focus-visible,:active,[aria-pressed=true]:not(.ah-auto),[aria-expanded=true],[aria-busy=true]');
       const meter = node.matches('progress,[role=progressbar],[role=meter]');
       const filled = !['transparent','rgba(0, 0, 0, 0)'].includes(css.backgroundColor);
       const accent = 'var(--dsw-alias-brand-primary,#448aff)';
-      const color = auto ? css.getPropertyValue('--ah-glow')
+      const color = auto ? css.getPropertyValue('--ah-glow') : quick ? css.getPropertyValue('--mon-source')
         : meter ? (css.accentColor && css.accentColor !== 'auto' ? css.accentColor : accent)
         : hot && !filled ? accent : filled ? css.backgroundColor : css.color;
-      const power = (hot ? .23 : meter ? .2 : filled ? .15 : .07) * Number(css.opacity);
+      const power = (quick ? hot ? .34 : .21 : hot ? .23 : meter ? .2 : filled ? .15 : .07) * Number(css.opacity);
       // select、进度条等原生替换元素只投光，不插入子节点。开关与宿主按钮的受光更弱。
-      const receiver = node.matches('button,[role=button]') && !node.matches('input,svg') && !node.isContentEditable;
+      const receiver = node.matches(lightSurfaces) && !node.matches('input,svg') && !node.isContentEditable;
       const width = node.clientWidth, height = node.clientHeight;
       const border = [node.clientTop, node.offsetWidth - width - node.clientLeft,
         node.offsetHeight - height - node.clientTop, node.clientLeft];
       return { ...box, local, auto, hot, color, power, receiver, width, height, border, wave: auto && node.classList.contains('ah-ack') };
     }
     function composerRoot(group) {
-      const dock = group.closest('[data-composer-dock]');
+      const dock = group.closest('[data-composer-dock],[data-composer-card]');
       if (dock?.parentElement) return dock.parentElement;
       const seat = group.closest('[data-composer-seat],[data-conversation-region=composer]');
       if (seat) return seat;
@@ -1030,8 +1095,24 @@ window.__ModuleLoader__.load({
       }
       return group;
     }
+    // 权限在卡片内，开关在卡片下方；同一输入区的两处入口共用测量和动画层。
+    const composerLights = new WeakMap();
     function watchReflections(group) {
       const root = composerRoot(group);
+      let shared = composerLights.get(root);
+      if (!shared) {
+        shared = { count: 0, stop: mountReflections(root) };
+        composerLights.set(root, shared);
+      }
+      shared.count++;
+      alignButtons(group);
+      return () => {
+        if (--shared.count) return;
+        composerLights.delete(root);
+        shared.stop();
+      };
+    }
+    function mountReflections(root) {
       const forced = window.matchMedia('(forced-colors: active)');
       const maps = new Map();
       let pending;
@@ -1040,21 +1121,19 @@ window.__ModuleLoader__.load({
       }
       const resize = new ResizeObserver(schedule);
       resize.observe(root);
-      if (root !== group) resize.observe(group);
       function paint() {
         pending = undefined;
-        if (!group.isConnected) return;
+        if (!root.isConnected) return;
         const sources = [];
         if (!forced.matches) {
           for (const node of root.querySelectorAll(lightControls)) {
             if (node.closest('[data-composer-overlay],[data-input-scroll],[contenteditable=true],[role=menu],[role=dialog],[hidden],[inert]')) continue;
-            if (node.closest('.dsh-auto-handoff') && !group.contains(node)) continue;
-            const source = controlLight(node, group);
+            const source = controlLight(node);
             if (source) sources.push(source);
           }
         }
         const targets = sources.filter(s => s.receiver);
-        const frame = targets.length && frameLights();
+        const frame = targets.length && frameLights(root);
         const rows = targets.length ? Array.from(litRows, row => lightBox(row)).filter(Boolean) : [];
         for (const [node, map] of maps) {
           if (targets.some(t => t.node === node)) continue;
@@ -1071,6 +1150,7 @@ window.__ModuleLoader__.load({
             map.className = 'mon-light-map';
             map.setAttribute('aria-hidden', 'true');
             map.toggleAttribute('data-static', target.position === 'static');
+            reflectionPart(map, 'mon-glass', true);
             maps.set(node, map);
             resize.observe(node);
           }
@@ -1082,11 +1162,13 @@ window.__ModuleLoader__.load({
         }
         // 读完几何再写入，最后统一对相。侧栏与红框用文档原点，开关、绿框和流星用可变速时钟。
         if (!timing.length) return;
-        const { start } = clock();
+        const { start, orbitStart, orbitRate } = clock();
         for (const { map, bitStart } of timing) {
           for (const a of map.getAnimations({ subtree: true })) {
             if (!a.animationName || a.animationName === 'mon-echo') continue;
-            const origin = a.animationName === 'mon-ref-pulse' ? 0 : a.animationName === 'mon-ref-drift' ? bitStart : start;
+            const comet = a.animationName === 'mon-ref-orbit';
+            if (comet && a.playbackRate !== orbitRate) a.playbackRate = orbitRate;
+            const origin = comet ? orbitStart : a.animationName === 'mon-ref-pulse' ? 0 : a.animationName === 'mon-ref-drift' ? bitStart : start;
             if (origin != null && (a.pending || a.startTime !== origin)) a.startTime = origin;
           }
         }
@@ -1101,7 +1183,7 @@ window.__ModuleLoader__.load({
         }
       });
       changes.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: [
-        'class','hidden','disabled','aria-pressed','aria-expanded','aria-disabled','data-auto','data-sending','data-model-compact',
+        'class','hidden','disabled','aria-pressed','aria-expanded','aria-disabled','aria-busy','data-auto','data-sending','data-model-compact',
       ] });
       for (const node of [document.documentElement, document.body]) {
         changes.observe(node, { attributes: true, attributeFilter: ['class','style','data-theme','data-color-scheme'] });
@@ -1111,7 +1193,7 @@ window.__ModuleLoader__.load({
       window.addEventListener('resize', schedule);
       document.addEventListener('visibilitychange', schedule);
       function onScroll({ target }) {
-        if (target.contains(group)) return schedule();
+        if (target.contains(root) || root.contains(target)) return schedule();
         for (const row of litRows) if (target.contains(row)) return schedule();
       }
       document.addEventListener('scroll', onScroll, true);
@@ -1129,9 +1211,36 @@ window.__ModuleLoader__.load({
         maps.clear();
       } };
       reflectionMaps.add(entry);
-      alignButtons(group);
       schedule();
       return entry.remove;
+    }
+
+    const composerSheet = { href: 'mon-composer-1.5.7', precedence: 'mon-composer' };
+    function ContinueButton({ sessionId, sessions, locked }) {
+      const button = React.useRef(null);
+      const [sending, setSending] = React.useState(false);
+      const [error, setError] = React.useState('');
+      React.useEffect(() => watchReflections(button.current), []);
+      async function send() {
+        setSending(true);
+        setError('');
+        try {
+          // 与宿主 Conversation.send 一样投递一条纯文本；不接管编辑器、附件、命令或引用。
+          const session = sessions.binding(sessionId)?.session;
+          if (!session) throw new Error('会话已关闭');
+          const result = await session.prompt([{ type: 'text', text: '继续' }], 'queue');
+          if (!result.ok) setError(result.error.message);
+        } catch (e) { setError(e.message || '会话不可用'); }
+        finally { setSending(false); }
+      }
+      return h(React.Fragment, null,
+        h('button', { ref: button, className: 'mon-continue', type: 'button', disabled: locked || sending,
+          'aria-busy': sending, 'data-failed': error ? '' : undefined,
+          title: error ? `发送失败：${error}` : '发送「继续」', onMouseDown: e => e.preventDefault(), onClick: send },
+          h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+            h('path', { d: 'M3 3.5 7.5 8 3 12.5 M8 3.5 12.5 8 8 12.5', stroke: 'currentColor', strokeWidth: 1.75,
+              strokeLinecap: 'round', strokeLinejoin: 'round' })), '继续'),
+        h('style', composerSheet, style));
     }
 
     function Handoff({ sessionId, watchHandoff, inConversation }) {
@@ -1148,7 +1257,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'dsh-auto-handoff', role: 'group', 'aria-label': view.resume ? '自动续接' : '自动交接', 'data-auto': auto?.checked,
         'data-resume': view.resume ? '' : undefined, 'data-unconfirmed': view.resume && view.error ? '' : undefined,
         ref: bindGroup, onAnimationStart: onButtonAnimation },
-        h('style', null, style),
+        h('style', composerSheet, style),
         view.busy && !view.compact && h('progress', { 'aria-label': view.status }),
         !view.compact && h('span', { role: 'status', title: view.hint, 'aria-description': view.hint }, view.status),
         ...view.controls.flatMap(({ action, label, title, run, checked, saving }) => {
@@ -2791,7 +2900,7 @@ window.__ModuleLoader__.load({
         ['butler', 'Bot 管家', '关闭会停止管家和助手的问答、定时提醒与记忆整理。保留已有数据，错过的提醒不会补发。'],
       ]],
       ['本地会话历史', [
-        ['manualDelete', '侧栏手动删除', '点垃圾桶或「删除会话」，确认后永久删除。运行中的会话不能删。'],
+        ['manualDelete', '侧栏手动删除', '点垃圾桶或「删除会话」，确认后永久删除会话及其子代理历史。运行中的会话不能删。'],
         ['autoCleanup', '自动删除旧会话', '保留当前和前一个会话。只永久删除同链中已核验、步数和用户轮数均达标的更早主会话。未达标或统计不明会保留。与手动删除独立。'],
       ]],
       ['Lite 轻量功能', [
@@ -3135,7 +3244,7 @@ window.__ModuleLoader__.load({
         return h('section', { className: 'mon-prompt' },
           h('h3', null, '自定义提示词'),
           h('p', null, '三类提示词（含默认和自定义）只对 6.3 Astra 和 gemini-4-neon-high 生效。主会话和子代理分别按各自模型判断。'),
-          h('p', null, '蜂群主代理和子代理提示词仅在「自动交接」模式下开启蜂群后生效。「自动续接」和「全部关闭」保留已保存的内容，但不发送这两段。通用提示词不受自动模式影响。'),
+          h('p', null, '蜂群主代理和子代理提示词仅在「自动交接」模式下开启蜂群后生效。「自动续接」和「全部关闭」保留已保存的内容，不发送这两段，也不自动催停或催子代理补步。通用提示词不受自动模式影响。'),
           keys.length > 1 && h('div', { className:'mon-prompt-types', role:'group', 'aria-label':'提示词类型' },
             ...keys.map(key => h('button', { key, type:'button', 'aria-pressed':key === promptKey,
               'data-dirty':drafts[key] ? '' : undefined, onClick:() => selectPrompt(key) }, promptTypes[key][0]))),
@@ -3203,7 +3312,8 @@ window.__ModuleLoader__.load({
             shared && stepEditor(), shared && limitEditor('minimumTurns', '用户轮数至少', '轮'),
             shared && h('details', { className: 'mon-qualification' }, h('summary', null, '为什么主会话合格了，侧栏还有红框或红绿交替？'),
               h('p', null, '侧栏只给 6.3 Astra 和 gemini-4-neon-high 的主会话加框。主会话或任一直系子代理结束后未达标，主会话行就会红绿交替。首次请求失败且从未收到模型响应的会话不计入核验。'),
-              h('p', null, `全部达标后恢复常规灯效：0–${minimum} 步显示红框，第 ${minimum + 1} 步起绿框常亮。`),
+              h('p', null, '鼠标悬停在红绿交替的行上，或用键盘聚焦该行，可查看谁没达标、各自还差几步或几轮。同名子代理用短 ID 区分。'),
+              h('p', null, `达标按累计步数和轮数核验。自动续接时，括号内和常规边框看本段步数；其他模式下，常规边框看累计步数。0–${minimum} 步显示红框，第 ${minimum + 1} 步起按偏好显示绿框。`),
               h('p', null, '修改后会重新检查已有会话，蜂群核验和自动删除旧会话使用新标准。自定义和留空的提示词保留，自动交接条件不变。')),
             ...rows.map(row), shared && h(GlowSettings, { minimum, target: 'sidebar' }), label === 'Lite 轻量功能' && info('lite'));
         }));
@@ -3627,13 +3737,35 @@ window.__ModuleLoader__.load({
     function sessionLights(sessions, modules) {
       const list = sessions?.list, rows = new Map(), names = new Map();
       const reads = new Set(), waiting = new Set();
+      // 只刷新前端时，旧后台的 monActivity 没有本段字段。复用当前会话按钮已取得的
+      // 真实进度，按会话记住本段起点；不为其他行发 status，也不借用父会话的计数。
+      const bases = new Map(), readers = new Set();
+      function remember(id, progress) {
+        if (!Number.isSafeInteger(progress?.totalSteps) || !Number.isSafeInteger(progress.steps)) return;
+        const base = progress.totalSteps - progress.steps;
+        const previous = bases.get(id);
+        if (base < 0 || progress.steps < 0 || (previous?.base === base && previous.total === progress.totalSteps)) return;
+        bases.set(id, { base, total: progress.totalSteps });
+        for (const read of readers) read();
+        if (rows.has(id)) schedule();
+      }
+      function segment(id, activity) {
+        if (activity?.segmentSteps !== undefined) return activity.segmentSteps;
+        const known = bases.get(id);
+        if (known && Number.isSafeInteger(activity?.ownSteps)) return Math.max(activity.ownSteps, known.total) - known.base;
+      }
+      function subscribeSegments(read) { readers.add(read); return () => readers.delete(read); }
       let unsubscribe, scheduled = false, closed = false;
       const checks = new Map();
       let checkTimer, checking;
       const readTurns = () => modules.getSnapshot().minimumTurns ?? 1;
-      let turns = readTurns(), minimum = modules.getSnapshot().minimumSteps;
+      let turns = readTurns(), minimum = modules.getSnapshot().minimumSteps, segmented = usesSegments(modules);
       const stopRule = modules.subscribe(() => {
-        const next = readTurns(), steps = modules.getSnapshot().minimumSteps;
+        const next = readTurns(), steps = modules.getSnapshot().minimumSteps, useSegments = usesSegments(modules);
+        if (segmented !== useSegments) {
+          segmented = useSegments;
+          if (rows.size) schedule();
+        }
         if (turns === next && minimum === steps) return;
         turns = next;
         minimum = steps;
@@ -3644,7 +3776,8 @@ window.__ModuleLoader__.load({
         if (rows.size) schedule();
       });
       function alertRow(record, shortfall) {
-        if (!!record.shortfall === shortfall) return;
+        // 核验仍不足时也通知当前浮层；其余同色行无需重绘。
+        if (!record.shortfall && !shortfall) return;
         record.shortfall = shortfall;
         for (const notify of record.views) notify(shortfall ? 'shortfall' : record.value);
       }
@@ -3767,16 +3900,22 @@ window.__ModuleLoader__.load({
       }
       function check(snapshot, id, record) {
         const item = snapshot?.byId?.[id], p = snapshot?.projectionsBySession?.[id];
-        if (!item || item.id !== id || item.removed || ['side', 'subagent'].includes(item.origin) ||
+        const child = item?.origin === 'subagent';
+        if (!item || item.id !== id || item.removed || item.origin === 'side' || child !== record.child ||
             item.formatStatus === 'migration-required' || p?.state === 'migration-required') return false;
         const values = p?.values ?? item.projectionValues;
-        if (!record.attempted && !reads.has(id) && typeof sessions.refreshProjections === 'function' &&
-            p?.state !== 'ready' && p?.state !== 'loading' &&
-            (p?.error || !values?.sessionStats || !values.modelSelection)) waiting.add(id);
-        const steps = record.ownSteps === undefined ? values?.sessionStats?.steps : record.ownSteps;
-        if (record.failed || p?.error || p?.state === 'error' || !Number.isSafeInteger(steps) || steps < 0) return false;
-        const selection = values.modelSelection, route = selection?.next ?? selection?.lastUsed;
-        if (!matches(route)) return false;
+        const activity = activityOf(snapshot, id);
+        // 核验返回的 ownSteps 是分支累计值，不能覆盖本段，也不能拿父会话步数代替子代理步数。
+        const legacy = segmented && activity && !Object.hasOwn(activity, 'segmentSteps');
+        const steps = segmented ? segment(id, activity) ?? (legacy ? activity.ownSteps : undefined)
+          : child ? activity?.ownSteps : record.ownSteps === undefined ? values?.sessionStats?.steps : record.ownSteps;
+        const selection = values?.modelSelection;
+        if (!child && selection && !matches(selection.next ?? selection.lastUsed)) return false;
+        const missing = ((segmented || child) && steps == null) ||
+          (!child && p?.state !== 'ready' && (p?.error || !selection || (!segmented && !values?.sessionStats)));
+        if (missing && p?.state !== 'loading' && !record.attempted && !reads.has(id) &&
+            typeof sessions.refreshProjections === 'function') waiting.add(id);
+        if ((!child && !selection) || (record.failed && missing) || p?.error || p?.state === 'error' || !Number.isSafeInteger(steps) || steps < 0) return false;
         return earlyCount(steps, minimum) ? 'red' : 'green';
       }
       function refresh() {
@@ -3802,7 +3941,7 @@ window.__ModuleLoader__.load({
         }
         schedule();
       }
-      function watch(id, notify, sidebar = false) {
+      function watch(id, notify, sidebar = false, child = false) {
         if (closed || !id || !list) return () => {};
         if (!rows.size) {
           unsubscribe = list.subscribe?.(schedule);
@@ -3810,7 +3949,7 @@ window.__ModuleLoader__.load({
           document.addEventListener('visibilitychange', retry);
         }
         let record = rows.get(id);
-        if (!record) rows.set(id, record = { listeners: new Set(), views: new Set() });
+        if (!record) rows.set(id, record = { child, listeners: new Set(), views: new Set() });
         const group = sidebar ? record.views : record.listeners;
         group.add(notify);
         if (record.value !== undefined) notify(sidebar && record.shortfall ? 'shortfall' : record.value);
@@ -3834,8 +3973,10 @@ window.__ModuleLoader__.load({
         checks.clear();
         waiting.clear();
       }
-      return { watch, close() {
+      return { watch, remember, segment, subscribeSegments, close() {
         closed = true;
+        bases.clear();
+        readers.clear();
         stopRule();
         disconnect();
         for (const entry of names.values()) entry.controller.abort();
@@ -3856,6 +3997,10 @@ window.__ModuleLoader__.load({
       :focus-visible > .mon-row-light { inset:2px; }
       :focus-visible + * > .mon-row-light { top:0; }
       :where([role=treeitem], [data-row-key], [data-session-id]):has(+ :focus-visible) > .mon-row-light { bottom:0; }
+      /* 子代理绿边只缩进绝对定位的装饰层，原生行高、间距、缩进和点击区均不变。 */
+      .mon-row-light[data-child][data-tone=green] { inset:3px; border-radius:16px; }
+      .mon-row-light[data-child][data-tone=green] > .mon-row-flare {
+        box-shadow:inset 0 0 0 1.5px color-mix(in srgb,currentColor 86%,transparent),inset 0 0 5px color-mix(in srgb,currentColor 32%,transparent); }
       /* 通过绿框常亮；只有红框整层呼吸，流光和方块跟随明灭。 */
       @media (forced-colors:none) {
         .mon-row-light { padding:5px; mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
@@ -3916,10 +4061,38 @@ window.__ModuleLoader__.load({
         .mon-row-light[data-tone=green] { border:1px dashed CanvasText; }
         .mon-row-light[data-tone=shortfall] { border:4px double Highlight; }
       }
+      .mon-row-reasons {
+        --paper:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base,Canvas)); --ink:var(--dsw-alias-label-primary,CanvasText);
+        --muted:color-mix(in srgb,var(--ink) 68%,var(--paper)); --rule:color-mix(in srgb,var(--ink) 12%,transparent);
+        --warn:color-mix(in srgb,#ff654d 60%,var(--ink));
+        box-sizing:border-box; position:fixed; z-index:110; width:min(304px,calc(100vw - 16px));
+        padding:0 14px; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; border:1px solid var(--rule);
+        border-radius:14px; background:var(--paper); color:var(--ink); box-shadow:0 10px 32px #0b15251f,0 2px 6px #0b152512;
+        font:400 13px/19px 'Segoe UI','Microsoft YaHei UI',sans-serif; font-variant-numeric:tabular-nums;
+        text-align:start; white-space:normal; overflow-wrap:anywhere; user-select:text; }
+      .mon-reason-head,.mon-reason-name { display:flex; align-items:baseline; justify-content:space-between; gap:4px 10px; }
+      .mon-reason-head { position:sticky; top:0; z-index:1; flex-wrap:wrap; padding:11px 0 9px; background:var(--paper); border-bottom:1px solid var(--rule); }
+      .mon-reason-head b { font-size:14px; font-weight:600; }
+      .mon-reason-head b::before { content:''; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--warn); margin:0 7px 2px 1px; }
+      .mon-reason-head span { font-size:12px; color:var(--muted); }
+      .mon-row-reason { padding:10px 0 11px; }
+      .mon-row-reason + .mon-row-reason { border-top:1px solid var(--rule); }
+      .mon-reason-name bdi { font-weight:600; }
+      .mon-reason-name span { color:var(--muted); font:12px/17px ui-monospace,Consolas,monospace; flex:none; max-width:45%; }
+      .mon-reason-stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(116px,100%),1fr)); gap:5px 12px; margin-top:6px; }
+      .mon-reason-stats > span { display:flex; flex-wrap:wrap; align-items:center; gap:3px 7px; color:var(--muted); }
+      .mon-reason-stats em { font-size:12px; line-height:18px; font-weight:500; font-style:normal; }
+      .mon-reason-stats [data-short] { color:var(--ink); }
+      .mon-reason-stats [data-short] em { padding:0 6px; border-radius:6px; font-weight:600; color:var(--warn); background:color-mix(in srgb,var(--warn) 10%,transparent); }
+      @media (forced-colors:active) {
+        .mon-row-reasons { border-color:CanvasText; }
+        .mon-reason-stats [data-short] em { outline:1px solid Highlight; }
+      }
     `;
-    function rowLight() {
+    function rowLight(child) {
       const layer = document.createElement('span');
       layer.className = 'mon-row-light';
+      if (child) layer.dataset.child = '';
       layer.setAttribute('aria-hidden', 'true');
       const track = document.createElement('span');
       track.className = 'mon-row-track';
@@ -3942,10 +4115,191 @@ window.__ModuleLoader__.load({
       return layer;
     }
 
-    function mountRowLights(signals) {
+    function reasonPanel(sessionId, data) {
+      const { minimumSteps, minimumTurns, items } = data || {};
+      const count = n => Number.isSafeInteger(n) && n >= 0;
+      if (!count(minimumSteps) || !count(minimumTurns) || !Array.isArray(items)) return;
+      const entries = items.filter(item => typeof item?.id === 'string' && item.id && count(item.steps) && count(item.turns) &&
+        (item.steps < minimumSteps || item.turns < minimumTurns));
+      if (!entries.length) return;
+      // 宿主 ID 常有公共前缀。优先取末八位，尾部也相同则扩到足以辨认。
+      const ids = [...new Set(entries.map(item => item.id))];
+      let digits = 8;
+      while (new Set(ids.map(id => id.slice(-digits))).size < ids.length) digits += 2;
+      const tip = botElement('div', 'mon-row-reasons');
+      tip.id = 'mon-row-reasons';
+      tip.tabIndex = -1;
+      tip.setAttribute('role', 'tooltip');
+      const head = botElement('div', 'mon-reason-head');
+      head.append(botElement('b', '', `未达标 · ${entries.length}`), botElement('span', '', '自身进度 / 合格线'));
+      tip.append(head);
+      function measure(n, limit, unit) {
+        const value = botElement('span', '', `${n}/${limit} ${unit}`);
+        value.toggleAttribute('data-short', n < limit);
+        value.append(botElement('em', '', n < limit ? `差 ${limit - n} ${unit}` : '达标'));
+        return value;
+      }
+      for (const { id, label, steps, turns } of entries) {
+        const entry = botElement('div', 'mon-row-reason'), name = botElement('div', 'mon-reason-name');
+        const title = id === sessionId ? '主会话' : (typeof label === 'string' && label.trim()) || '子代理';
+        name.append(botElement('bdi', '', title));
+        if (id !== sessionId) name.append(botElement('span', '', '#' + id.slice(-digits)));
+        const stats = botElement('div', 'mon-reason-stats');
+        stats.append(measure(steps, minimumSteps, '步'), measure(turns, minimumTurns, '轮'));
+        entry.append(name, stats);
+        tip.append(entry);
+      }
+      return tip;
+    }
+
+    // 只在闪烁行上监听。悬停、键盘焦点与浮层共用一次读取；离开后不缓存会话明细。
+    function mountRowReasons() {
+      let active;
+      function close() {
+        if (!active) return;
+        const view = active;
+        active = undefined;
+        clearTimeout(view.leave);
+        clearTimeout(view.delay);
+        view.events.abort();
+        view.read?.abort();
+        if (!view.tip) return;
+        const described = view.anchor.getAttribute('aria-describedby')?.split(/\s+/) ?? [];
+        const kept = described.filter(id => id && id !== view.tip.id);
+        if (kept.length) view.anchor.setAttribute('aria-describedby', kept.join(' '));
+        else view.anchor.removeAttribute('aria-describedby');
+        view.tip.remove();
+      }
+      function place() {
+        if (!active?.tip) return;
+        const { item: { row, id }, tip } = active;
+        const r = row.getBoundingClientRect(), w = document.documentElement.clientWidth, h = window.innerHeight;
+        if (!r.width || !r.height || r.right <= 0 || r.bottom <= 0 || r.left >= w || r.top >= h) return close();
+        const gap = 8, width = tip.offsetWidth;
+        const right = r.right + width + gap * 2 <= w, left = r.left >= width + gap * 2;
+        const x = right ? r.right + gap : left ? r.left - gap - width : Math.max(gap, Math.min(r.left, w - width - gap));
+        let top = gap, bottom = h - gap;
+        // 桌面版与新版标题卡的定位方式不同。按实际边界分配上下空间，保留标题、复制和跑马灯。
+        function avoid(box) {
+          if (box.right <= x || box.left >= x + width) return;
+          if (box.top - top > bottom - box.bottom) bottom = Math.min(bottom, box.top - gap);
+          else top = Math.max(top, box.bottom + gap);
+        }
+        avoid(r);
+        let card = document.querySelector(`template[data-mon-hover="${id}"]`)?.parentElement;
+        while (card && getComputedStyle(card).position !== 'fixed') card = card.parentElement;
+        if (card) avoid(card.getBoundingClientRect());
+        tip.style.maxHeight = Math.max(0, Math.min(440, bottom - top)) + 'px';
+        tip.style.left = x + 'px';
+        tip.style.top = Math.max(top, Math.min(r.top, bottom - tip.offsetHeight)) + 'px';
+      }
+      async function load(view) {
+        view.delay = undefined;
+        view.dirty = false;
+        view.nextRead = performance.now() + 1000;
+        const { row, id } = view.item;
+        const controller = view.read = new AbortController(), { signal } = controller;
+        const timeout = setTimeout(() => { if (active === view) close(); }, 12000);
+        try {
+          const response = await fetch('api/auto-handoff', {
+            method: 'POST', mode: 'same-origin', credentials: 'same-origin', signal,
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'sidebarReasons', sessionId: id }),
+          });
+          const data = response.ok && await response.json();
+          if (active !== view) return;
+          const tip = reasonPanel(id, data);
+          if (!tip || !row.isConnected || document.hidden) return close();
+          if (!view.tip) {
+            view.tip = tip;
+            const description = view.anchor.getAttribute('aria-describedby');
+            view.anchor.setAttribute('aria-describedby', description ? description + ' ' + tip.id : tip.id);
+            tip.onpointerenter = () => clearTimeout(view.leave);
+            tip.onpointerleave = event => { if (active === view && !row.contains(event.relatedTarget)) close(); };
+            document.body.append(tip);
+            place();
+          } else if (view.tip.textContent !== tip.textContent) {
+            view.tip.replaceChildren(...tip.childNodes);
+            place();
+          }
+        } catch { if (active === view) close(); }
+        finally {
+          clearTimeout(timeout);
+          view.read = undefined;
+          if (active === view && view.dirty) schedule(view);
+        }
+      }
+      // 列表的 seq 会随流式响应频繁变化。首次计时不重置，后续仅合并变化，不轮询。
+      function schedule(view) {
+        if (view.delay != null) return;
+        if (view.read) { view.dirty = true; return; }
+        const wait = view.nextRead ? Math.max(0, view.nextRead - performance.now()) : view.keyboard ? 70 : 180;
+        view.delay = setTimeout(() => load(view), wait);
+      }
+      function open(item, keyboard) {
+        if (document.hidden) return;
+        if (active?.item === item) {
+          clearTimeout(active.leave);
+          return;
+        }
+        close();
+        const events = new AbortController(), options = { capture: true, signal: events.signal };
+        const anchor = keyboard ? document.activeElement : item.row;
+        const view = active = { item, keyboard, anchor, events };
+        const outside = event => { if (!view.tip?.contains(event.target)) close(); };
+        for (const type of ['pointerdown', 'dragstart', 'scroll', 'visibilitychange']) document.addEventListener(type, outside, options);
+        for (const type of ['blur', 'pagehide', 'resize']) window.addEventListener(type, close, { signal: events.signal });
+        document.addEventListener('keydown', event => {
+          if (['Escape', 'Enter', ' ', 'ContextMenu', 'F10'].includes(event.key)) close();
+        }, options);
+        document.addEventListener('focusin', event => { if (!item.row.contains(event.target)) outside(event); }, options);
+        schedule(view);
+      }
+      function update(item) {
+        const { row } = item;
+        if (item.child || item.tone !== 'shortfall' || !row.isConnected) {
+          if (active?.item === item) close();
+          item.events?.abort();
+          item.events = undefined;
+          return;
+        }
+        if (item.events) {
+          if (active?.item === item) schedule(active);
+          return;
+        }
+        item.events = new AbortController();
+        const options = { signal: item.events.signal };
+        row.addEventListener('pointerenter', event => {
+          if (!event.buttons && event.pointerType !== 'touch') open(item, false);
+        }, options);
+        row.addEventListener('pointerleave', event => {
+          if (active?.item !== item || active.tip?.contains(event.relatedTarget)) return;
+          // 仅允许指针越过行和浮层之间的窄缝；切行和未完成的请求立即撤掉。
+          if (!active.tip || !event.relatedTarget || event.relatedTarget.closest(rowBoundary)) close();
+          else active.leave = setTimeout(close, 120);
+        }, options);
+        row.addEventListener('focusin', event => { if (event.target.matches(':focus-visible')) open(item, true); }, options);
+        row.addEventListener('focusout', () => { if (active?.item === item) close(); }, options);
+        // 先停在行上，随后批量核验才点亮的情形。
+        if (row.matches(':focus-visible') || row.querySelector(':focus-visible')) open(item, true);
+        else if (row.matches(':hover')) open(item, false);
+      }
+      return { update, place, close };
+    }
+
+    function HoverMarker({ sessionId, hover }) {
+      // 原生标题卡会在父级 layout effect 中按实测高度再次上移，子节点挂载时的位置还不是最终值。
+      React.useLayoutEffect(() => {
+        const frame = requestAnimationFrame(() => hover.place?.());
+        return () => cancelAnimationFrame(frame);
+      }, [sessionId, hover]);
+      return h('template', { 'data-mon-hover': sessionId });
+    }
+
+    function mountRowLights(signals, hover) {
       const keyed = '[role=treeitem][data-row-key^="session:"]', marker = 'template[data-mon-session]';
-      const targets = `${keyed},${marker}`;
-      const rows = new Map();
+      const childMarker = 'template[data-mon-child]', activity = '[data-activity-row]';
+      const targets = `${keyed},${marker},${childMarker},${activity}`;
+      const rows = new Map(), reasons = mountRowReasons();
       // 仅在行或容器变化时批量读写。offsetTop 不受宿主重排过渡的 transform 影响。
       let fitFrame;
       function fit() {
@@ -3964,6 +4318,7 @@ window.__ModuleLoader__.load({
           layer.style.setProperty('--mon-top', `${top}px`);
           layer.style.setProperty('--mon-bottom', `${bottom}px`);
         }
+        reasons.place();
         refreshReflections();
       }
       function scheduleFit() { fitFrame ??= requestAnimationFrame(fit); }
@@ -3977,7 +4332,7 @@ window.__ModuleLoader__.load({
           item.layer = undefined;
           return;
         }
-        const layer = item.layer ??= rowLight();
+        const layer = item.layer ??= rowLight(item.child);
         litRows.add(layer);
         if (layer.dataset.tone !== tone) { layer.dataset.tone = tone; refreshReflections(); }
         if (layer.parentNode !== row) { row.append(layer); scheduleFit(); }
@@ -3985,11 +4340,15 @@ window.__ModuleLoader__.load({
       function hide(item) {
         item.off?.();
         item.off = item.tone = undefined;
+        reasons.update(item);
         paint(item);
       }
       function show(item) {
         if (item.off) return;
-        item.off = signals.watch(item.id, tone => { item.tone = tone; paint(item); }, true);
+        item.off = signals.watch(item.id, tone => {
+          if (tone !== item.tone) { item.tone = tone; paint(item); }
+          reasons.update(item);
+        }, !item.child, item.child);
       }
       const visible = typeof IntersectionObserver === 'function' && new IntersectionObserver(entries => {
         for (const entry of entries) {
@@ -3998,11 +4357,19 @@ window.__ModuleLoader__.load({
         }
       }, { rootMargin: '80px 0px' });
       function sync() {
-        const found = new Map();
+        const found = new Map(), children = new Set();
         // 新壳空白行没有操作插槽；旧壳没有行键时由常驻的零尺寸标记确认所属行。
         for (const node of document.querySelectorAll(targets)) {
           if (node.matches(keyed)) found.set(node, node.dataset.rowKey.slice(8));
-          else {
+          else if (node.matches(childMarker)) {
+            const row = node.closest('[role=treeitem][aria-level]');
+            if (row) { found.set(row, node.dataset.monChild); children.add(row); }
+          } else if (node.matches(activity)) {
+            if (node.closest('[data-session-panel-activities="subagents"]')) {
+              found.set(node, node.dataset.activityRow);
+              children.add(node);
+            }
+          } else {
             const row = node.closest('[role=treeitem], [data-row-key], [data-session-id]');
             if (row && !row.hasAttribute('data-row-key')) found.set(row, node.dataset.monSession);
           }
@@ -4025,7 +4392,7 @@ window.__ModuleLoader__.load({
         } else if (found.size) scheduleFit();
         for (const [row, id] of found) {
           if (!id || rows.has(row)) continue;
-          const item = { row, id };
+          const item = { row, id, child: children.has(row) };
           rows.set(row, item);
           if (visible) visible.observe(row);
           else show(item);
@@ -4043,9 +4410,12 @@ window.__ModuleLoader__.load({
         }
       });
       const stop = glowStores.sidebar.subscribe(() => { for (const item of rows.values()) if (item.tone === 'green') paint(item); });
-      observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-row-key', 'data-mon-session'] });
+      observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-row-key', 'data-mon-session', 'data-mon-child', 'data-activity-row'] });
+      hover.place = reasons.place;
       sync();
       return () => {
+        hover.place = undefined;
+        reasons.close();
         observer.disconnect();
         visible?.disconnect?.();
         if (resize) resize.disconnect();
@@ -4179,12 +4549,274 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dsh-ah-delete-id' }, 'ID', h('code', { dir: 'ltr' }, target.sessionId))),
           h('div', { id: 'dsh-ah-delete-info' },
             h('p', null, '将立即删除本地会话历史，', h('strong', null, '此操作不可撤销。')),
-            h('p', { className: 'dsh-ah-delete-detail' }, '对应的会话助手、它的聊天和定时任务也会移除。部分版本还会删除关联子代理和侧聊的历史。项目文件不受影响。'))),
+            h('p', { className: 'dsh-ah-delete-detail' }, '对应的会话助手、它的聊天和定时任务也会移除。会一并删除当前归属的子代理和多级后代历史，0.4 还包括关联侧聊。项目文件不受影响。'))),
         h('footer', null,
           h('button', { ref: cancel, type: 'button', onClick: deletion.cancel }, '取消'),
           h('button', { type: 'button', className: 'dsh-ah-danger', onClick: deletion.confirm }, '立即删除'))),
         notice && h('div', { className: 'dsh-ah-delete-error', role: 'alert' }, notice.title, '：', notice.error));
     }
+
+    // 沿圆角矩形的真实周长采样，相位顺时针推进；首尾共用一个周期，四角也不断开。
+    // 只在尺寸变化时重建波形，帧间插值由浏览器完成，不跑逐帧脚本。
+    function mountChildWave(host) {
+      const frame = document.createElement('div');
+      frame.className = 'mon-child-wave';
+      frame.setAttribute('aria-hidden', 'true');
+      const svg = (tag, attrs) => {
+        const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+        for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, value);
+        return el;
+      };
+      const canvas = svg('svg', { 'fill-rule': 'evenodd' });
+      frame.append(canvas);
+      host.append(frame);
+      function draw() {
+        const w = frame.clientWidth, h = frame.clientHeight;
+        if (w < 48 || h < 48) return;
+        const guide = svg('rect', { width: w, height: h, rx: host === document.body ? 22 : 13, visibility: 'hidden' });
+        canvas.replaceChildren(guide);
+        const length = guide.getTotalLength(), count = Math.ceil(length / 7);
+        if (!count) return;
+        const points = Array.from({ length: count }, (_, i) => guide.getPointAtLength(length * i / count));
+        const slow = matchMedia('(prefers-reduced-motion: reduce)').matches ? 2 : 1;
+        for (const [spacing, depth, amplitude, seconds] of [[210, 8, 4.8, 3.4], [135, 5, 2.6, 2.7]]) {
+          const waves = Math.max(2, Math.round(length / spacing));
+          const frames = Array.from({ length: 9 }, (_, n) => {
+            let d = `M-5 -5H${w + 5}V${h + 5}H-5Z`;
+            for (let i = 0; i < count; i++) {
+              const a = points[(i + count - 1) % count], b = points[(i + 1) % count];
+              const dx = b.x - a.x, dy = b.y - a.y;
+              const offset = (depth + amplitude * Math.sin(2 * Math.PI * (i * waves / count - n / 8))) / Math.hypot(dx, dy);
+              const x = points[i].x - dy * offset, y = points[i].y + dx * offset;
+              d += `${i ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`;
+            }
+            return d + 'Z';
+          });
+          const path = svg('path', { d: frames[0] });
+          path.append(svg('animate', { attributeName: 'd', values: frames.join(';'), dur: `${seconds * slow}s`, repeatCount: 'indefinite' }));
+          canvas.append(path);
+        }
+        guide.remove();
+      }
+      const resize = new ResizeObserver(draw);
+      resize.observe(frame);
+      refreshReflections();
+      return () => { resize.disconnect(); frame.remove(); refreshReflections(); };
+    }
+    function useChildIdentity({ sessionId, useSession, useSessions }) {
+      const child = useSession(s => s.removed ? false : s.subagent || s.origin === 'subagent' ? true : undefined);
+      const listed = useSessions(s => s.byId[sessionId]?.origin === 'subagent');
+      return child ?? listed;
+    }
+    function ChildWindow(props) {
+      const child = useChildIdentity(props);
+      const visible = props.usePanelInfo(s => s.activePanelId === null);
+      const show = visible && child;
+      React.useLayoutEffect(() => show ? mountChildWave(document.body) : undefined, [show]);
+      return null;
+    }
+    function sideChildReading(Conversation, props) {
+      const marker = React.useRef(null);
+      const child = useChildIdentity(props);
+      React.useLayoutEffect(() => {
+        const host = marker.current?.closest('[data-sidebar-chat]');
+        if (host && child) return mountChildWave(host);
+      }, [child]);
+      return h(React.Fragment, null, h('template', { ref: marker }), h(Conversation, props));
+    }
+
+    // 只装饰宿主已有的插槽单元，保留原来的布局、翻译、弹窗、点击和快捷键。
+    function decorateSlot(slots, name, id, locale, render) {
+      if (!slots.entries || !slots.subscribe) return;
+      slots.inject(name, () => {
+        let original, remove;
+        function sync() {
+          const base = slots.entries(name).find(e => e.options.id === id && e.locale === locale && !e.options.priority);
+          if (base === original) return;
+          original = base;
+          remove?.();
+          remove = base && slots.register({ ...base.options, name, priority: -1, locale, inject: base.inject },
+            props => render(base.component, props));
+        }
+        sync();
+        const unsubscribe = slots.subscribe(name, sync);
+        return () => { unsubscribe(); remove?.(); };
+      });
+    }
+
+    function activityReading(Pill, props, modules, signals) {
+      const activity = props.useProjection('monActivity');
+      const segmented = React.useSyncExternalStore(modules.subscribe, () => usesSegments(modules));
+      const current = React.useSyncExternalStore(signals.subscribeSegments,
+        () => segmented ? signals.segment(props.sessionId, activity) : activity?.turnSteps);
+      function useProjection(key, ...args) {
+        const projected = props.useProjection(key, ...args);
+        if (!activity || !projected || key !== 'sessionStats') return projected;
+        return { ...projected, decodeMs: activity.decodeMs, decodeTokens: activity.decodeTokens };
+      }
+      function t(key, params) {
+        if (key === 'stats.counts' && Number.isSafeInteger(current)) params = { ...params, steps: `${params.steps}(${current})` };
+        return props.t(key, params);
+      }
+      return h(Pill, { ...props, useProjection, t });
+    }
+
+    // 旧版目录没有行插槽。仅在目录自己的投影副本里为标题附一个零尺寸标记；
+    // 同名、重排、折叠和多层目录均按 entry.id 绑定，字符串化的无障碍名称仍为原文。
+    const catalogViews = new WeakMap();
+    function taggedCatalog(source, summaries) {
+      if (!source) return source;
+      const cached = catalogViews.get(source);
+      if (cached && cached.summaries === summaries) return cached.view;
+      const view = { ...source };
+      for (const [id, snapshot] of Object.entries(source)) {
+        const entries = snapshot.values?.subagentCatalog;
+        if (!entries?.length) continue;
+        const subagentCatalog = entries.map(entry => {
+          if (entry.mode === 'external') return entry;
+          // 新壳无描述时先展示会话标题，代理名在主标题或副标题中始终出现。
+          const name = summaries && !entry.label && entry.mode === 'continuable';
+          const text = name ? entry.name ?? entry.id : summaries
+            ? entry.label || summaries[entry.id]?.title || entry.id : entry.label ?? entry.id;
+          const label = [text, h('template', { key: entry.id, 'data-mon-child': entry.id })];
+          label.toString = () => text;
+          return { ...entry, [name ? 'name' : 'label']: label };
+        });
+        view[id] = { ...snapshot, values: { ...snapshot.values, subagentCatalog } };
+      }
+      catalogViews.set(source, { view, summaries });
+      return view;
+    }
+    function catalogReading(Catalog, props) {
+      const useSessions = (select, ...args) => props.useSessions(state => {
+        const result = select(state);
+        return result === state.projectionsBySession ? taggedCatalog(result, props.prepareCatalog && state.byId) : result;
+      }, ...args);
+      return h(Catalog, { ...props, useSessions });
+    }
+
+    // mon-drafts:start
+    function installDrafts(ctx, React) {
+      const { sessions, slots } = ctx;
+      if (!sessions?.binding || !sessions.retain) return;
+      const tracked = new Map(), h = React.createElement;
+      // 只用原生会话 Store，不建一份会在清空或发送后重新回填的草稿副本。
+      function stored(id) {
+        try {
+          const draft = JSON.parse(localStorage.getItem(`dsh.conversation.${id}`))?.draft;
+          return typeof draft === 'string' ? { text: draft, references: [] } : draft;
+        } catch { return undefined; }
+      }
+      function pending(shell, state) {
+        return state.phase === 'sending' || state.phase === 'submitting' || state.phase === 'adjudicating' || !!shell.detachedDrafts?.size;
+      }
+      function track(binding, shell, actions) {
+        const { sessionId: id, session } = binding;
+        let held, last, views = 0;
+        const record = { mount, stop, shell };
+        tracked.set(binding, record);
+        const offInput = shell.state.subscribe(sync);
+        const offSession = session.subscribe(() => { if (session.getSnapshot().removed) stop(); });
+
+        function release() {
+          const previous = held;
+          held = undefined;
+          previous?.release();
+        }
+        function stop() {
+          if (tracked.get(binding) !== record) return;
+          tracked.delete(binding);
+          offInput(); offSession(); release();
+        }
+        function sync() {
+          if (tracked.get(binding) !== record) return;
+          if (sessions.binding(id) !== binding || session.getSnapshot().removed) return stop();
+          const state = shell.state.getSnapshot(), draft = shell.draftSnapshot;
+          // 宿主的 writer 只在视图 useEffect 挂载期间有效。直接写同一 Store 的同一份
+          // 语义快照，保留命令、引用、引用块；切走后的提交成功、失败还原也跟随原壳。
+          if (draft && draft !== last) {
+            last = draft;
+            actions.setDraft(draft);
+          }
+          // 导航先释放 mainView，再清理 React 视图，不能等到 cleanup 才留住草稿。
+          // 0.2 引用连历史一起保留；离开时核对文本已写回即可释放。附件只存在于输入壳。
+          if (!pending(shell, state) && !state.attachmentIds?.length) {
+            if (!state.draft && (!held || !stored(id)?.text)) return views ? release() : stop();
+            if (!views && draft && JSON.stringify(stored(id)) === JSON.stringify(draft)) return stop();
+          }
+          if (!held) {
+            const target = sessions.subagentAddress?.(id) ?? id;
+            held = sessions.retain(target, { source: 'monDraft', connection: false });
+          }
+        }
+        function mount() {
+          views++;
+          sync();
+          return () => { views--; sync(); };
+        }
+        return record;
+      }
+
+      // 桌面“新建”会分配新的 ID，旧空白行随即被侧栏和搜索隐藏。只导航回原会话，
+      // 不把它的正文、引用或附件复制进新会话。多个空白草稿按预览分别选择。
+      function preview(id) {
+        const shell = tracked.get(sessions.binding(id))?.shell;
+        const state = shell?.state.getSnapshot();
+        if (state && pending(shell, state)) return '';
+        const text = state ? state.draft : stored(id)?.text;
+        if (typeof text === 'string' && text.trim()) return text.trim().replace(/\s+/gu, ' ');
+        return state?.attachmentIds?.length ? `${state.attachmentIds.length} 个附件` : '';
+      }
+      function BlankDrafts({ sessionId, useSessions, useWorkspaces }) {
+        const byId = useSessions(s => s.byId), workspaces = useWorkspaces(s => s);
+        const rows = React.useMemo(() => {
+          const workspace = workspaces.items.find(w => w.sessionIds.includes(sessionId));
+          if (!workspace || !byId[sessionId]?.retainedBy?.mainView) return [];
+          const result = [];
+          for (const id of workspace.sessionIds) {
+            const row = byId[id];
+            if (id === sessionId || !row?.blank || row.running || row.origin === 'subagent' || row.origin === 'side' || workspaces.archivedSessionIds.includes(id)) continue;
+            const text = preview(id);
+            if (text) result.push({ id, text });
+          }
+          return result;
+        }, [sessionId, byId, workspaces]);
+        if (!rows.length) return null;
+        const label = '返回未发送草稿';
+        const buttons = rows.map(({ id, text }) => h('button', {
+          key: id, type: 'button', title: text.slice(0, 160), onClick: () => ctx.uiWorkspace.openSession(id),
+        }, rows.length === 1 ? label + ' · ' : '', text.slice(0, 80)));
+        return h('div', { className: 'mon-draft-links' }, h('style', null, `
+          .mon-draft-links { color:var(--dsw-alias-label-secondary, inherit); font:13px/1.6 system-ui; margin:0 0 6px; min-width:0; }
+          .mon-draft-links :is(summary,button) { cursor:pointer; padding:3px 9px; border:0; background:none; color:inherit; border-radius:8px; font:inherit; }
+          .mon-draft-links button { display:block; text-align:start; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; }
+          .mon-draft-links :is(summary,button):hover { background:var(--dsw-alias-interactive-bg-hover,#8882); }
+          .mon-draft-links details { max-height:130px; overflow:auto; }
+        `), rows.length === 1 ? buttons[0] : h('details', { key: sessionId }, h('summary', null, `${label} (${rows.length})`), ...buttons));
+      }
+      function DraftBinding({ sessionId, session, actions, inputActions, useSessions, useWorkspaces }) {
+        React.useLayoutEffect(() => {
+          if (!sessionId || !inputActions) return;
+          const binding = sessions.binding(sessionId);
+          const service = binding?.ctx.get('conversation');
+          if (!service?.input?.for) return;
+          const shell = service.input.for(binding.ctx);
+          if (shell.actions !== inputActions) return;
+          return (tracked.get(binding) ?? track(binding, shell, actions)).mount();
+        }, [sessionId, actions, inputActions]);
+        return session?.blank && !session.removed && !session.subagent && useSessions && useWorkspaces
+          ? h(BlankDrafts, { sessionId, useSessions, useWorkspaces }) : null;
+      }
+
+      // conversation.view 声明时 conversation.session 的 Store 已注册；这时 input.dock
+      // 也已声明，同时覆盖空白新会话、普通会话和侧开对话。无工作区时没有输入壳。
+      slots.inject('conversation.view', () => {
+        const store = slots.entries('conversation.session').find(e => e.store?.spec?.persist === 'dsh.conversation')?.store;
+        if (store) return slots.register({ name: 'conversation.input.dock', id: 'mon-drafts', store }, DraftBinding);
+      });
+      ctx.effect(() => () => { for (const record of tracked.values()) record.stop(); });
+    }
+    // mon-drafts:end
 
     function installResumeLines(ctx) {
       const kind = 'mon-resume-line';
@@ -4243,8 +4875,18 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'sessions', 'layout', 'uiWorkspace', 'uiConversation'],
       apply(ctx) {
+        installDrafts(ctx, React);
         if (ctx.uiConversation?.events) installResumeLines(ctx);
-        const modules = moduleStore(ctx);
+        const actions = 'conversation.session.header.actions';
+        decorateSlot(ctx.slots, 'conversation.input.permission', undefined, 'permission.access', (Permission, props) =>
+          h(React.Fragment, null, h(Permission, props), h(ContinueButton, { key: props.sessionId,
+            sessionId: props.sessionId, locked: props.locked, sessions: ctx.sessions })));
+        decorateSlot(ctx.slots, actions, 'subagent-catalog', 'subagent', catalogReading);
+        decorateSlot(ctx.slots, 'conversation.session.header.lineage', undefined, 'subagent', catalogReading);
+        decorateSlot(ctx.slots, 'sidebar.chat.conversation', undefined, undefined, sideChildReading);
+        ctx.slots.inject(actions, () => ctx.slots.register({ name: actions, id: 'mon-child-frame' }, ChildWindow));
+        const modules = moduleStore(ctx), signals = sessionLights(ctx.sessions, modules);
+        decorateSlot(ctx.slots, dock, 'activity', 'chat', (Pill, props) => activityReading(Pill, props, modules, signals));
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section', id: 'mon-modules', order: 545, label: '老Mon 模块', inject: () => ({ modules }),
         }, ModuleSettings));
@@ -4257,11 +4899,15 @@ window.__ModuleLoader__.load({
         const closeSessionMenus = installSessionMenus(ctx, modules, store, deletion);
         modules.subscribe(() => { if (!modules.enabled('manualDelete')) deletion.cancel(); });
         ctx.effect?.(() => installTransferredParents(ctx.sessions));
-        const signals = sessionLights(ctx.sessions, modules);
+        const hover = {};
+        const hoverSlot = 'sidebar.session.row.hover';
+        ctx.slots.inject(hoverSlot, () => ctx.slots.register({
+          name: hoverSlot, id: 'mon-row-hover', inject: () => ({ hover }),
+        }, HoverMarker));
         let stopRows;
         const startRows = () => {
           stopRows?.();
-          const stop = stopRows = mountRowLights(signals);
+          const stop = stopRows = mountRowLights(signals, hover);
           return () => { if (stopRows === stop) { stop(); stopRows = undefined; } };
         };
         ctx.effect?.(() => () => {
@@ -4292,7 +4938,7 @@ window.__ModuleLoader__.load({
               stopProjection = tone = undefined;
             }
             render();
-          }, prior, modules);
+          }, prior, modules, signals);
           return () => { stopProjection?.(); stop(); };
         };
         const list = ctx.sessions?.list;
