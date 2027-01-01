@@ -1,0 +1,46 @@
+{
+  "name": "@local/dsh-auto-handoff",
+  "version": "1.4.0",
+  "description": "老Mon插件：6.3 Astra 与 gemini-4-neon-high 主会话自动交接、手动交接与后代核验、Bot 管家与定时提醒、同链历史保护，可选子代理交接与 Agent Lite",
+  "private": true,
+  "type": "module",
+  "engines": { "dsh": "0.2.1-rc.2 || 0.3.0-rc.3 || 0.4.0-rc.2" },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "client.js", "cordis.patch.yml", "document.js", "icon.svg", "index.js",
+    "maintenance.js", "package.json", "README.md", "relay.js", "sessions.js",
+    "assets/mon.webp", "bot/guide.js", "bot/http.js", "bot/model.js",
+    "bot/policy.js", "bot/service.js", "bot/state.js", "docs/DETAIL.md",
+    "locale/en.json", "locale/zh.json", "bot/knowledge/operations.js",
+    "bot/knowledge/settings.js",
+    "modules/children/index.js", "modules/children/evidence.js", "modules/children/notices.js",
+    "modules/settings/index.js",
+    "modules/lite/index.js", "modules/lite/compact.js", "modules/lite/kit.js",
+    "modules/lite/kit.ps1", "modules/lite/notification.js",
+    "modules/astra/images.js",
+    "modules/children/gate.js",
+    "modules/children/rounds.js",
+    "modules/swarm/index.js",
+    "modules/children/transfer.js",
+    "bot/actions.js"
+  ],
+  "scripts": {
+    "test": "node --unhandled-rejections=strict --test test/*.test.js test/knowledge/*.test.js test/chat-schedule/*.test.js",
+    "test:release": "node --experimental-vm-modules --test test/release/v130/*.test.js",
+    "check:release": "pwsh -NoProfile -File test/release/v130/pack.ps1"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-workspace"]
+    }
+  }
+}

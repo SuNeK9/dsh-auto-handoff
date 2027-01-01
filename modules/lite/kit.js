@@ -1,0 +1,61 @@
+import { statSync } from 'node:fs'
+import { basename, dirname, join, normalize } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+// 仅允许白名单内的 current 可执行文件；不执行 shims、不猜版本、不遍历程序、不联网。
+const files = {
+  FD: 'fd/current/fd.exe', FZF: 'fzf/current/fzf.exe', RG: 'ripgrep/current/rg.exe',
+  JQ: 'jq/current/jq.exe', BAT: 'bat/current/bat.exe', ZIP: '7zip/current/7z.exe',
+  GH: 'gh/current/bin/gh.exe', QEMU: 'qemu/current/qemu-system-x86_64.exe'
+}
+const runner = fileURLToPath(new URL('./kit.ps1', import.meta.url))
+const localPath = p => typeof p === 'string' && /^[a-z]:[\\/]/i.test(p) && !/[\r\n\0]/.test(p)
+function file(p) {
+  try { return statSync(p, {throwIfNoEntry:false})?.isFile() === true } catch { return false }
+}
+export function discover(root = '', env = process.env) {
+  if (typeof root !== 'string' || (root && !localPath(root))) return {}
+  const roots = root ? [root] : [env.SCOOP, env.SCOOP_GLOBAL]
+  if (!root) {
+    for (const item of (env.PATH ?? env.Path ?? '').split(';')) {
+      const path = item.trim().replace(/^"|"$/g, '')
+      if (localPath(path) && basename(path).toLowerCase() === 'shims') roots.push(dirname(path))
+    }
+    if (localPath(env.USERPROFILE)) roots.push(join(env.USERPROFILE, 'scoop'))
+  }
+  const bins = {}
+  for (const dir of new Set(roots.filter(localPath).map(normalize))) {
+    for (const [name, relative] of Object.entries(files)) {
+      const path = join(dir, 'apps', relative)
+      if (!bins[name] && file(path)) bins[name] = path
+    }
+  }
+  return bins
+}
+export function actions(b) {
+  return [b.FD && 'dirs', b.FD && b.FZF && 'fuzzy', b.RG && 'count', b.JQ && 'json',
+    b.BAT && 'number', b.ZIP && 'list/test', b.GH && 'repo', b.QEMU && 'machines'].filter(Boolean)
+}
+// 仅在已注入的 shellEnv 作用域内注册。旧调用即使保留 resolve，关闭后也拿不到变量。
+export async function connectKit(scope, active, root) {
+  if (process.platform !== 'win32' || !file(runner)) return
+  const bins = discover(root)
+  const features = actions(bins)
+  if (!features.length) return
+  const values = { DSH_LITE: runner }
+  for (const [key, exe] of Object.entries(bins)) values['DSH_LITE_' + key] = exe
+  const variables = Object.fromEntries(Object.keys(values).map(key => [key, { description: `本机工具：${key.slice(9) || 'PowerShell 入口'}` }]))
+  const registration = scope.shellEnv.register({
+    name: 'local-agent-lite', variables,
+    resolve(exec) {
+      try {
+        if (!active() || exec?.host || (exec?.name && exec.name !== 'pwsh')) return {}
+        return { ...values }
+      } catch { return {} }
+    },
+  })
+  // Cordis 的同步 disposer 也带 then，不能将其当成普通的异步注册结果。
+  const dispose = typeof registration === 'function' ? registration : await registration
+  const hint = `本机 pwsh 专项：& $env:DSH_LITE help（${features.join(' ')}）；常规文件读写和搜索仍用原工具。`
+  return { hint, dispose: typeof dispose === 'function' ? dispose : undefined }
+}

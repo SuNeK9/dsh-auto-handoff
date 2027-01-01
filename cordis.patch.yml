@@ -1,0 +1,7 @@
+- insert:
+    - id: local-auto-handoff
+      name: '@local/dsh-auto-handoff'
+      config:
+        stepLimit: 65
+        tokenLimit: 240000
+        timeoutSeconds: 900
