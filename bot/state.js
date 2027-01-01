@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { viewActivity } from './activity.js'
 import { soulTemplate } from './policy.js'
 
 export class BotServiceError extends Error {}
@@ -192,6 +193,15 @@ export function validate(state) {
     let last = 0
     for (const t of b.turns) {
       ok(plain(t) && validPrompt(t.prompt) && validTime(t.at))
+      if (t.activity !== undefined) {
+        const a = t.activity, count = n => Number.isSafeInteger(n) && n >= 0
+        ok(plain(a) && ['completed', 'cancelled', 'failed'].includes(a.result) && count(a.models) && count(a.revision) && count(a.ms))
+        ok(Array.isArray(a.events) && a.events.length <= 48 && a.events.every(e => plain(e) && count(e.ms) &&
+          ['管家','Agent','交接'].includes(e.source) && singleLine(e.label, 200)))
+        if (a.agent) ok(plain(a.agent) && singleLine(a.agent.label, 200) && ['step','turn','steps','turns'].every(k => a.agent[k] == null || count(a.agent[k])))
+        if (a.handoff) ok(plain(a.handoff) && singleLine(a.handoff.label, 200) && typeof a.handoff.pending === 'boolean' &&
+          (!a.handoff.pending || (validSourceId(a.handoff.sessionId) && singleLine(a.handoff.id, 200))))
+      }
       if (t.files !== undefined) ok(Array.isArray(t.files) && t.files.length <= 6 && t.files.every(f =>
         plain(f) && fileName(f.name) && ['text', 'image'].includes(f.type) && (!f.ref || (f.type === 'image' && validImage(f.ref)))))
       if (t.scope !== undefined) ok(typeof t.scope === 'string' && /^[a-zA-Z0-9_-]{1,160}:\d{1,15}$/.test(t.scope))
@@ -215,7 +225,7 @@ export function validate(state) {
   }
 }
 
-export function snapshot(state, models, jobs) {
+export function snapshot(state, models, jobs, lookup) {
   const error = row => row.error ? { error: row.error } : {}
   return {
     soulTemplate,
@@ -224,7 +234,11 @@ export function snapshot(state, models, jobs) {
       ...(b.parentId ? { parentId: b.parentId } : {}), busy: !!b.active, ...error(b),
       ...(b.source && { source: { id: b.source.id, title: b.source.title } }),
       ...(b.link && { link: { id: b.link.id, title: b.link.title } }),
-      ...(b.active && jobs?.get(b.id) && { requestId: jobs.get(b.id).requestId, preview: jobs.get(b.id).preview || '' }),
+      ...(b.active && jobs?.get(b.id) && { requestId: jobs.get(b.id).requestId, preview: jobs.get(b.id).preview || '',
+        ...jobs.get(b.id).progress?.() }),
+      ...(b.turns.some(t => t.activity) && {
+        activities: b.turns.flatMap(t => [...(t.seq ? [null] : []), viewActivity(t.activity, lookup) ?? null]),
+      }),
       messages: b.turns.flatMap(t => {
         const out = [{ role: 'user', text: t.prompt, at: t.at, ...(t.local && { local: true }),
           ...(t.files && { files: structuredClone(t.files) }) }]
@@ -455,17 +469,17 @@ export function schedule(state, b, data, now) {
     updateHistory(b)
   }
 }
-export function unschedule(state, taskId) {
+export function unschedule(state, taskId, now, jobs) {
   const index = state.tasks.findIndex(t => t.id === taskId)
   check(index >= 0, '未找到指定任务。')
   const [task] = state.tasks.splice(index, 1)
   const b = findBot(state, task.botId)
-  if (b.active === taskId) finish(state, b, errors.cancelled)
+  if (b.active === taskId) finish(state, b, errors.cancelled, undefined, now, undefined, jobs?.get(b.id)?.activity)
 }
 
-export function recover(state, now) {
+export function recover(state, now, jobs) {
   let changed = false
-  for (const b of state.bots) if (b.active) { finish(state, b, errors.interrupted); changed = true }
+  for (const b of state.bots) if (b.active) { finish(state, b, errors.interrupted, undefined, now, undefined, jobs?.get(b.id)?.activity); changed = true }
   for (const p of state.profiles) {
     if (p.summarizing) { delete p.summarizing; p.error = errors.interrupted; changed = true }
     if (p.due <= now) { p.due = now + interval; changed = true }
@@ -528,7 +542,10 @@ export function ask(state, b, prompt, now, task, attachments = []) {
     ...(task ? { scheduled: true } : { now }),
   } }
 }
-export function finish(state, b, error, text, now, proposal) {
+export function finish(state, b, error, text, now, proposal, activity) {
+  const result = !error ? 'completed' : [errors.cancelled, errors.stopped].includes(error) ? 'cancelled' : 'failed'
+  b.turns.at(-1).activity = activity?.snapshot(result) ?? { result, revision: 0, models: 0, events: [],
+    ms: Math.max(0, (now ?? b.turns.at(-1).at) - b.turns.at(-1).at) }
   const task = state.tasks.find(t => t.id === b.active)
   delete b.active
   if (task?.repeat === 'interval' && task.at <= now) advance(task, now)

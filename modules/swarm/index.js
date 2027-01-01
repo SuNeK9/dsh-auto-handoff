@@ -1,19 +1,16 @@
+import { ownStats, observedStats } from './stats.js'
 import { randomUUID } from 'node:crypto'
-import { lstat, realpath } from 'node:fs/promises'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
-import { documentLocation, folderRule, followupRule, readDocument } from '../../document.js'
+import { folderRule, followupRule } from '../../document.js'
 import { modelAllowsAuto } from '../../bot/policy.js'
 import { matchesModel } from '../astra/images.js'
 import { id, readProjections, service } from '../children/evidence.js'
 import { kind as childHandoff } from '../children/notices.js'
 
 export const minimumStepsDefault = 16
-const requiredTurns = singleTurn => singleTurn ? 1 : 2
+export const minimumTurnsDefault = 1
+export const requiredTurns = value => positive(value) ? value : undefined
 const dispatch = new Set(['subagent', 'subagent_fork', 'send_message'])
-const controls = new Set(['list_agents', 'interrupt_agent', 'list_subagent_models', 'ask_user_question',
-  'todo_write', 'get_goal', 'job_list', 'job_kill', 'job_output'])
-const drafting = new Set(['requesting', 'waiting'])
-const transfer = new Set([...drafting, 'creating', 'sending', 'paused', 'done'])
+const transfer = new Set(['requesting', 'waiting', 'creating', 'sending', 'paused', 'done'])
 const positive = n => Number.isSafeInteger(n) && n > 0
 const words = message => Array.isArray(message?.content) ? message.content
   .filter(p => p?.type === 'text' && typeof p.text === 'string').map(p => p.text).join('\n').trim() : ''
@@ -50,10 +47,10 @@ export function promptModel(name) {
 }
 
 // 仅匹配本插件两条角色提示的原生来源、摘要和完整消息形状。核验、补步、退出、交接等均保留。
-function swarmCopy({ role, source, content }) {
+export function swarmCopy({ role, source, content }) {
   return role === 'user' && source?.kind === 'local-mon-swarm' && source.form === 'notice' &&
     (source.summary === '蜂群模式已开启' || source.summary === '蜂群子代理' ||
-      /^蜂群子代理：(?:会话累计|自身)至少 \d+ 步(?:且至少 [12] 轮)?$/.test(source.summary)) &&
+      /^蜂群子代理：(?:会话累计|自身)至少 \d+ 步(?:且至少 [1-9]\d* 轮)?$/.test(source.summary)) &&
     content?.length === 1 && content[0]?.type === 'text' && content[0].text?.startsWith(noticePrefix)
 }
 function systemPart(message) {
@@ -74,6 +71,7 @@ function withoutPrompts(messages) {
 
 export function createPromptScope(ctx, sessions) {
   const prepared = new WeakMap(), legacySent = new WeakMap()
+  const swarmEnabled = () => sessions?.automation?.().mode === 'handoff'
   const allowed = (route, signal) => validRoute(route) && matchesModel(ctx.get?.('llm'), sessions,
     { provider: route.provider, model: route.model, signal }, promptModel)
   function register(scope, prompt) {
@@ -120,68 +118,37 @@ export function createPromptScope(ctx, sessions) {
         legacySent.set(session, step.enabled && (step.present || legacySent.get(session) === true))
       }
     }
-    if (messages?.some(m => swarmCopy(m) || systemPart(m))) {
-      return async () => await allowed(options, signal) ? messages : withoutPrompts(messages)
+    const hasSwarm = messages?.some(swarmCopy)
+    if (hasSwarm || messages?.some(systemPart)) {
+      return async () => {
+        if (!await allowed(options, signal)) return withoutPrompts(messages)
+        // 模式切换只投影角色副本，通用段、核验、退出通知和原始事件流不变。
+        return hasSwarm && !swarmEnabled() ? Object.freeze(messages.filter(m => !swarmCopy(m))) : messages
+      }
     }
   }
-  return { register, step, project }
+  return { register, step, project, swarmEnabled }
 }
-const lead = '蜂群模式已开启。主会话只协调、委派和汇总；查阅、修改、测试及独立复核均交本地子代理。' +
-  '别把活分的这么细，不要控制子代理数量。按完整任务或模块分工，相关的实现、测试、修复和验收尽量交给同一个子代理；人数按实际任务需要决定。' +
-  '明确各自范围、目录、授权和验收，互不覆盖；独立任务同一步分派。' +
-  '主代理必须主动让子代理达标。逐一核对每个子代理的累计步数和轮数。发现未达标，立即联系原子代理，安排有实际价值的补充工作，跟进并复核，直到两项都达标。' +
-  `不得空转、重复测试或另派凑数。用户可发“退出蜂群模式”。\n${followupRule}`
+const ownRule = '主会话和每个子代理分别按同一标准判断。每个会话独立统计，步数和轮数不能跨会话相加，不计继承历史。'
+const lead = (rule = ownRule) => '蜂群模式已开启。主会话可以直接查阅、修改、测试和独立复核项目，也可以搜索和更新目标，按需协调、委派和汇总。' +
+  '协同建议：别把活分的这么细，不要控制子代理数量。按完整任务或模块分工，相关的实现、测试、修复和验收尽量交给同一个子代理；人数按实际需要决定。' +
+  '明确各自范围、目录、授权和验收，互不覆盖；独立任务可在同一步分派。' + rule +
+  '主会话可关注每个子代理自身的步数和轮数，并在未达标时联系原子代理继续有实际价值的工作；主会话也可直接补齐查阅、修改、测试或验收。' +
+  '步数和轮数只用于进度与核验，不能替代功能验收。' +
+  `避免空转、重复测试或为凑数安排工作。用户可发“退出蜂群模式”。\n${followupRule}`
 const worker = `你是蜂群子代理，不是主会话。遵守原委派和用户限制。${folderRule}`
-export function qualificationPrompts(singleTurn, steps) {
-  const turns = requiredTurns(singleTurn)
-  return {
-    swarmLead: lead.replace('主代理必须主动让子代理达标。',
-      `主代理和每个子代理按各自的 DSH 会话累计至少 ${steps} 步且至少 ${turns} 轮，主代理必须主动让子代理达标。`),
-    swarmWorker: `${worker}本会话按 DSH 原生累计至少 ${steps} 步且至少 ${turns} 轮；已计入的继承历史不扣除。`,
-  }
+export function qualificationPrompts(minimumTurns, steps) {
+  const rule = `${ownRule}每个会话须至少 ${steps} 步且至少 ${requiredTurns(minimumTurns)} 轮。`
+  return { swarmLead: lead(rule), swarmWorker: worker + rule }
 }
 
-export const swarmDefaults = Object.freeze({ swarmLead: lead, swarmWorker: worker })
+export const swarmDefaults = Object.freeze({ swarmLead: lead(), swarmWorker: worker })
 
-// 备单只放行原项目或本次编号的专用文件，不放行通用脚本或补丁工具。
-async function documentPath(ctx, session, job, path) {
-  if (typeof path !== 'string' || !path || /[\u0000-\u001f]|(?:^|[\\/])\.\.(?:[\\/]|$)/.test(path)) return false
-  try {
-    const { root, workspaceRoot } = job.info
-    if (!isAbsolute(root) || !isAbsolute(workspaceRoot) || ctx.workingDirectory.host?.(session) ||
-        resolve(ctx.workingDirectory.get(session)) !== root || await realpath(root) !== root) return false
-    const parts = relative(root, resolve(root, path)).split(sep)
-    if (job.targetId === session.id) {
-      // 收单不能套用备单时允许文件尚不存在的规则。用新主的 cwd 核对路径、编号和既有摘要。
-      await readDocument({ ...job, file: parts.join('/') })
-      return true
-    }
-    const isolated = documentLocation(job, parts)
-    let file = root
-    for (const part of parts.slice(0, -1)) {
-      file = resolve(file, part)
-      // 只允许 write 自带的建父目录行为，缺失的普通项目目录仍不放行。
-      let dir
-      try { dir = await lstat(file) }
-      catch (error) { return isolated && error?.code === 'ENOENT' }
-      if (dir.isSymbolicLink() || !dir.isDirectory() || await realpath(file) !== file) return false
-    }
-    try {
-      const stat = await lstat(resolve(file, 'HANDOFF.md'))
-      return stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1
-    } catch (error) { return error?.code === 'ENOENT' }
-  } catch { return false }
-}
-
-// 使用 DSH 会话面板的原生累计值，不扣除继承、恢复及异常记录。
 const natural = n => Number.isSafeInteger(n) && n >= 0
-function totalsOf({ sessionStats: stats }) {
-  if (natural(stats?.steps) && natural(stats.turns)) return { steps: stats.steps, turns: stats.turns }
-}
 export const meetsMinimum = (stats, turns, steps = minimumStepsDefault) => stats.steps >= steps && stats.turns >= turns
 const progress = (stats, turns, steps) => `${stats.steps}/${steps} 步、${stats.turns}/${turns} 轮`
 function swarmTotals(ctx, session) {
-  try { return totalsOf(readProjections(ctx, session, ['sessionStats'])) }
+  try { return ownStats(session, readProjections(ctx, session, ['sessionStats']).sessionStats) }
   catch { return undefined }
 }
 const mainKeys = ['subagentCatalog', 'inbox', 'sessionStats']
@@ -228,21 +195,19 @@ async function endedWithWork(source, end, floor = source.inheritedEventCount ?? 
   return false
 }
 
-function childShortfall(values, row, turns, source, end, floor, minimumSteps) {
+function childShortfall(values, stats, row, turns, source, end, floor, minimumSteps) {
   const { subagent, subagentTiming: timing, inbox } = values
-  const stats = totalsOf(values)
   return !!stats && !meetsMinimum(stats, turns, minimumSteps) && subagent?.mode === row.mode && subagent.label === row.label &&
     typeof timing?.lastTurnCompleted === 'boolean' && !timing.active && emptyInbox(inbox) &&
     (timing.lastTurnCompleted || endedWithWork(source, end, floor))
 }
 
-function mainShortfall(values, turns, source, end, floor, minimumSteps) {
-  const stats = totalsOf(values)
+function mainShortfall(values, stats, turns, source, end, floor, minimumSteps) {
   return !!stats && !meetsMinimum(stats, turns, minimumSteps) && emptyInbox(values.inbox) && endedWithWork(source, end, floor)
 }
 
 // 只读当前可见父行及其直系目录。活动/清退中的子不下结论，冷记录变更才重读；不保留历史或消息。
-export function createSidebarCheck(ctx, singleTurn = () => true, ownership, minimumSteps = () => minimumStepsDefault) {
+export function createSidebarCheck(ctx, minimumTurns = () => minimumTurnsDefault, ownership, minimumSteps = () => minimumStepsDefault) {
   const cache = new Map(), running = new Map(), ended = new WeakMap(), inflight = new Map()
   function start(info) {
     if (!info?.local || !id(info.id) || !id(info.runId)) return
@@ -280,14 +245,15 @@ export function createSidebarCheck(ctx, singleTurn = () => true, ownership, mini
       if (view.source !== 'prepared' || view.revision !== stat.revision || !valid(view.header) ||
           view.header.createdAt !== stat.header.createdAt || !p?.values || p.error || p.asOfSeq !== cursor ||
           (persistedEventCount != null && persistedEventCount !== cursor + 1)) return
+      const stats = await observedStats(view)
       if (row) {
         if (childKeys.some(k => p.meta?.[k]?.error)) return
-        value = await childShortfall(p.values, row, turns, view.data ?? view, cursor + 1, view.inheritedEventCount, steps)
+        value = await childShortfall(p.values, stats, row, turns, view.data ?? view, cursor + 1, view.inheritedEventCount, steps)
       } else {
         const rows = p.meta?.subagentCatalog?.error ? [] : entries(p.values.subagentCatalog)
         const short = !p.meta?.sessionStats?.error && !p.meta?.inbox?.error &&
-          await mainShortfall(p.values, turns, view.data ?? view, cursor + 1, view.inheritedEventCount, steps)
-        value = { rows, short }
+          await mainShortfall(p.values, stats, turns, view.data ?? view, cursor + 1, view.inheritedEventCount, steps)
+        value = { rows, short, ...((view.inheritedEventCount > 0 || view.header.isSeeded) && { ownSteps: stats?.steps ?? null }) }
       }
     } finally { view[Symbol.dispose]() }
     if ((await ctx.sessionPersistence.stat(key))?.revision !== stat.revision || live(key)) return
@@ -302,48 +268,54 @@ export function createSidebarCheck(ctx, singleTurn = () => true, ownership, mini
     const agent = ctx.agents.get(row.id)
     if (ended.get(s) !== s.seq || !child(s.header, parent, row) || agent && agent.status !== 'idle') return false
     const end = s.seq
-    return await childShortfall(readProjections(ctx, s, childKeys), row, turns, s, end, undefined, steps) &&
+    const values = readProjections(ctx, s, childKeys)
+    return await childShortfall(values, ownStats(s, values.sessionStats), row, turns, s, end, undefined, steps) &&
       ctx.sessions.get(row.id) === s && s.seq === end && (ctx.agents.get(row.id)?.status ?? 'idle') === 'idle'
   }
   async function inspect(key, turns, steps) {
     const s = ctx.sessions.get(key)
-    let rows
+    let rows, ownSteps
     if (s) {
       if (!main(s.header, key)) return false
       const end = s.seq, values = readProjections(ctx, s, mainKeys)
       const idle = () => (ctx.agents.get(key)?.status ?? 'idle') === 'idle'
-      if (idle() && await mainShortfall(values, turns, s, end, undefined, steps) && s.seq === end && ctx.sessions.get(key) === s && idle()) return true
+      const stats = ownStats(s, values.sessionStats)
+      if (s.inheritedEventCount > 0 || s.header.isSeeded) ownSteps = stats?.steps ?? null
+      if (idle() && await mainShortfall(values, stats, turns, s, end, undefined, steps) && s.seq === end && ctx.sessions.get(key) === s && idle()) return { short: true, ownSteps }
       rows = entries(values.subagentCatalog)
     } else {
       const state = await cold(key, turns, undefined, undefined, steps)
       if (!state) return false
-      if (state.short) return true
+      ownSteps = state.ownSteps
+      if (state.short) return { short: true, ownSteps }
       rows = state.rows
     }
     for (const row of rows) {
       try {
-        if (await short(key, row, turns, steps) && !running.has(row.id) && ctx.sessions.get(key) === s) return true
+        if (await short(key, row, turns, steps) && !running.has(row.id) && ctx.sessions.get(key) === s) return { short: true, ownSteps }
       } catch { /* 单个子记录不可读不影响其他子代理。 */ }
     }
-    return false
+    return { short: false, ownSteps }
   }
-  function check(key) {
-    const turns = requiredTurns(singleTurn())
+  function details(key) {
+    const turns = requiredTurns(minimumTurns())
     const steps = minimumSteps()
     const token = `${steps}:${turns}:${key}`
     if (!inflight.has(token)) inflight.set(token, inspect(key, turns, steps).catch(() => false).finally(() => inflight.delete(token)))
     return inflight.get(token)
   }
+  const check = async key => !!(await details(key)).short
+  check.details = details
   return { start, finish, check }
 }
 
 /** 驻留期策略，不写会话偏好或交接票据。绝不创建、复活、打断或轮询代理。 */
-export function installSwarm(ctx, relay, prompt, singleTurn = () => true,
+export function installSwarm(ctx, relay, prompt, minimumTurns = () => minimumTurnsDefault,
   scope = createPromptScope(ctx, relay.sessions), minimumSteps = relay.sessions?.minimumSteps) {
   const currentMinimum = minimumSteps ?? (() => minimumStepsDefault)
-  const sidebar = createSidebarCheck(ctx, singleTurn, relay.sessions?.ownership, currentMinimum)
+  const sidebar = createSidebarCheck(ctx, minimumTurns, relay.sessions?.ownership, currentMinimum)
   prompt ??= (key, defaults) => defaults[key]
-  const promptText = key => prompt(key, minimumSteps ? qualificationPrompts(singleTurn(), currentMinimum()) : swarmDefaults)
+  const promptText = key => scope.swarmEnabled() ? prompt(key, qualificationPrompts(minimumTurns(), currentMinimum())) : ''
   const states = new WeakMap(), pending = new WeakMap(), receipts = new WeakMap(), runs = new Map()
   let closed = false
   const live = a => !!a?.session && a.id === a.session.id && ctx.agents.get(a.id) === a && ctx.sessions.get(a.id) === a.session
@@ -352,47 +324,13 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true,
   const active = r => r && !r.quiet && states.get(r.root.session)?.mode === r.mode && live(r.root) && live(r.parent) &&
     live(r.child) && r.child.session === r.session && !busy(r.root.session)
 
-  const documents = new WeakMap()
-  function documentJob(session, name) {
-    const own = relay.records.get(session.id)
-    if (drafting.has(own?.phase) && ['read', 'write', 'edit'].includes(name)) return own
-    const incoming = states.get(session)?.incoming
-    if (name !== 'read' || !incoming || busy(session)) return
-    // finish 会替换原票据对象。只接受本次已移交的同一份单，而不按目标 ID 扫描任意父记录。
-    const job = relay.records.get(incoming.sessionId)
-    if (job?.transferred && job.phase !== 'cancelled' && job.targetId === session.id && job.id === incoming.id &&
-        job.digest === incoming.digest && job.folder === incoming.folder && job.isolated === incoming.isolated) return incoming
-  }
-  function toParent(run, args) {
-    if (!live(run.parent) || run.invalid) return false
-    if (args?.agent_id === run.parent.id && !args.agent) return true
-    try { return !!args?.agent && args.agent === ctx.get?.('subagents')?.namesOf?.(run.child)?.parent }
-    catch { return false }
-  }
-  function denial(exec) {
-    const { agent, name, arguments: args } = exec
-    if (closed || !agent) return
-    const session = agent.session, primary = states.get(session)?.mode
-    const run = runs.get(agent.id)
-    if (!primary && run?.child !== agent) return
-    if (dispatch.has(name) && busy(primary ? session : run.root.session)) {
-      if (!primary && name === 'send_message' && toParent(run, args)) return
-      return '交接收尾期间禁止新委派或唤醒旧子，请只核实进度。'
-    }
-    if (!primary || !exec.parent && (controls.has(name) || dispatch.has(name))) return
-    const permit = documents.get(exec)
-    if (permit && !exec.parent && args?.file_path === permit.path && documentJob(session, name) === permit.job &&
-        !relay.deleting.has(session.id) && !exec.signal?.aborted && live(agent) && !ctx.workingDirectory.host?.(session) &&
-        resolve(ctx.workingDirectory.get(session)) === permit.job.info.root) return
-    return '蜂群模式：主会话仅可协调、委派和汇总，业务操作交给子代理。原主备单时可读写原项目或本次编号专用位置的 HANDOFF.md，新主接手时只可读取本次已核验的交接单。'
+  // 交接时只让原主暂停派工，不接管子代理的工具调用。
+  function denial({ agent, name }) {
+    if (closed || !agent || !dispatch.has(name) || !states.get(agent.session)?.mode) return
+    if (busy(agent.session)) return '交接收尾期间禁止新委派或唤醒旧子。'
   }
   async function tools(exec, next) {
-    const session = exec.agent?.session
-    if (closed || !session || !states.get(session)?.mode && !runs.has(session.id)) return next()
-    const job = !exec.parent && states.get(session)?.mode && documentJob(session, exec.name)
-    const path = exec.arguments?.file_path
-    documents.delete(exec)
-    if (job && await documentPath(ctx, session, job, path)) documents.set(exec, { job, path })
+    if (!dispatch.has(exec.name)) return next()
     const reason = denial(exec)
     if (reason) return { kind: 'deny', reason }
     const result = await next()
@@ -434,7 +372,7 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true,
     if (!state) states.set(s, state = { requests: new Set(), seen: new Set() })
     state.requests.add(draft.rpcId)
     if (draft.on) state.mode ??= {}
-    else state.mode = state.incoming = undefined
+    else state.mode = undefined
   }
 
   function observe(s, event) {
@@ -469,7 +407,7 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true,
       } else if (type === 'step/end' && data.step === r.step) {
         r.step = undefined
       } else if (type === 'turn/end') {
-        // subagent/end 通知时宿主可能已释放子会话，在本轮结束时保留原生累计值。
+        // subagent/end 通知时宿主可能已释放子会话，在本轮结束时保留本会话自身统计。
         r.totals = swarmTotals(ctx, s)
         r.noResponse = false
         if (failedTurn(data.reason)) {
@@ -493,7 +431,7 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true,
   function stopping({ agent, turn, signal }) {
     const r = runs.get(agent.id)
     if (closed || !r || r.child !== agent || !r.open || r.turn !== turn || !r.assigned || !r.canContinue ||
-        signal.aborted || agent.status !== 'running' || r.step || r.nudges >= 2 ||
+        signal.aborted || agent.status !== 'running' || relay.sessions?.childClosing?.(agent) || r.step || r.nudges >= 2 ||
         agent.inbox.nextStep.length || agent.inbox.nextTurn.length || !active(r)) return
     const stats = swarmTotals(ctx, r.session)
     // 同一轮内追加步骤不会增加轮数。
@@ -501,7 +439,7 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true,
     if (!stats || stats.steps >= minimum) return
     if (r.nudges && stats.steps <= r.at + 1) return
     r.nudges++; r.at = stats.steps; r.canContinue = false
-    const value = progress(stats, requiredTurns(singleTurn()), minimum)
+    const value = progress(stats, requiredTurns(minimumTurns()), minimum)
     agent.steer(notice(`会话累计 ${value}，尚未达标`,
       `会话累计 ${value}。仅在原范围内还有实质验证可做时继续，例如复核未覆盖的边界、负例和回归；保留已完成结果并汇报证据。` +
       '若已无必要工作、受阻、取消或需交接，以【蜂群停止】说明未达标原因，勿空转、重派或扩大权限。'))
@@ -548,14 +486,14 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true,
     const s = agent.session, notes = [], state = states.get(s), run = runs.get(agent.id)
     const claimed = messages.filter(m => decision.messages.includes(m))
     const inbox = receipts.get(agent)
-    const results = [], turns = requiredTurns(singleTurn()), minimum = currentMinimum()
+    const results = [], turns = requiredTurns(minimumTurns()), minimum = currentMinimum()
     for (const m of claimed) {
       if (m.source?.kind !== 'subagent-settled') continue
       const result = inbox?.get(m.id)
       if (result && result.child === m.source.senderSessionId) {
         for (const row of result.rows) results.push(report(row, turns, minimum))
         inbox.delete(m.id)
-      } else if (state?.mode || run) results.push({ text: '有原生结算无法核验累计步数和轮数，不计达标', problem: true })
+      } else if (state?.mode || run) results.push({ text: '有原生结算无法核验本会话的步数和轮数，不计达标', problem: true })
     }
     if (results.length) {
       const summary = results.length === 1 ? results[0].text : `${results.length} 项，${results.filter(line => line.problem).length} 项未达标或无法核验`
@@ -568,7 +506,7 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true,
       if (m) pending.set(s, { agent, signal, messageId: m.id, rpcId: m.source.rpcId, on, from: s.seq })
       if (on === false) notes.push(notice('蜂群模式已退出', '已退出蜂群模式。不会自动中断或重新派发既有子任务。'))
       else if (on || state?.mode && (payload.step === 1 || claimed.some(owner))) {
-        if (busy(s)) notes.push(notice('蜂群让位于主交接', '交接优先：只整理进度与核验结果，禁止新委派和唤醒旧子，不等待补步。'))
+        if (busy(s)) notes.push(notice('蜂群让位于主交接', '交接优先：只按现有进度写单并回执。'))
         else if (enabled) {
           const text = promptText('swarmLead')
           if (text) notes.push(notice('蜂群模式已开启', text))
@@ -600,12 +538,7 @@ export function installSwarm(ctx, relay, prompt, singleTurn = () => true,
   if (relay.sessions) relay.sessions.moveSwarm = (parent, next, ids) => {
     const state = states.get(parent.session)
     if (!state?.mode || !ids.size) return
-    const job = relay.records.get(parent.id)
-    const incoming = job?.targetId === next.id && job.file && job.digest && job.folder && typeof job.isolated === 'boolean' ? {
-      sessionId: parent.id, targetId: next.id, id: job.id, started: job.started, digest: job.digest,
-      isolated: job.isolated, folder: job.folder, info: { ...job.info, root: job.folder },
-    } : undefined
-    states.set(next.session, { mode: state.mode, requests: new Set(), seen: new Set(state.seen), incoming })
+    states.set(next.session, { mode: state.mode, requests: new Set(), seen: new Set(state.seen) })
     for (const r of runs.values()) if (r.root === parent) {
       if (r.parent === parent && !ids.has(r.info.id)) continue
       r.root = next

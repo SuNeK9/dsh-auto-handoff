@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute, relative, sep } from 'node:path'
-import { checkDescendants } from './modules/children/gate.js'
+import { answer, assistantText } from './document.js'
+import { checkDescendants, checkMainJobs } from './modules/children/gate.js'
 
 function requireText(value, name) {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${name}不能为空`)
@@ -48,6 +49,56 @@ function hasInput(events) {
     (type === 'agent/inbox/spliced' && data.inserted.some(m => m.source?.kind === 'user')))
 }
 
+// 只有当前备单 RPC 的最终文本需要缓发。工具步骤一旦可辨就直通，避免缓冲写单工具的参数和结果。
+async function* receiptStream(stream, job) {
+  const pending = [], blocks = new Map()
+  let tools = false, finish = 'stop'
+  for await (const chunk of stream) {
+    const type = chunk.blockType ?? chunk.block?.type
+    if (!tools && (type === 'tool-call' || chunk.type === 'tool-call-delta')) {
+      tools = true
+      yield* pending
+      pending.length = 0
+    }
+    if (tools || (!pending.length && type !== 'text' && chunk.type !== 'text-delta')) {
+      yield chunk
+      continue
+    }
+    pending.push(chunk)
+    if (chunk.type === 'finish') finish = chunk.reason.kind
+    if (type !== 'text' && chunk.type !== 'text-delta') continue
+    const block = blocks.get(chunk.index) ?? {}
+    if (chunk.type === 'text-delta') block.delta = (block.delta ?? '') + chunk.text
+    if (chunk.type === 'block-end') block.text = chunk.block.text
+    blocks.set(chunk.index, block)
+  }
+  if (pending.length && finish === 'stop') {
+    const parts = [...blocks.values()]
+    const text = parts.map(b => b.text ?? b.delta).join('')
+    // 增量和最终块都能显示给用户；不能只核验其中一个，更不能截取末行冒充成功。
+    if (!answer(text, job.id, job.reason) || parts.some(b => b.delta != null && b.text != null && b.delta !== b.text)) {
+      // 不造新回执，也不触发模型重试。保留推理和用量，轮尾按未收到回执处理。
+      for (const chunk of pending) {
+        if (chunk.type === 'finish') {
+          const { replayState, ...end } = chunk
+          yield end
+        } else if (!blocks.has(chunk.index)) yield chunk
+      }
+      return
+    }
+  }
+  yield* pending
+}
+
+export function installReceiptStream(ctx, relay) {
+  ctx.on('llm/stream', (options, next) => {
+    const job = relay.records.get(options.sessionId)
+    if (!job || relay.closed || job.retryReceipt || !['requesting', 'waiting'].includes(job.phase) ||
+        !job.sourceRequest || rpcId(options.messages?.findLast(m => m.source?.kind === 'user')) !== job.sourceRequest) return next()
+    return receiptStream(next(), job)
+  })
+}
+
 function observeEnds(ctx, fn, enabled) {
   // 只消费订阅后的实时追加；用 Session 对象隔开同一 ID 的不同生命周期。
   const next = new WeakMap(ctx.sessions.list().map(session => [session, session.seq]))
@@ -77,7 +128,7 @@ function observeEnds(ctx, fn, enabled) {
       const current = state ?? { requests: new Set() }
       if (current.turn != null && current.turn !== data.turn) return
       current.turn = data.turn
-      current.text = data.message.content.filter(part => part.type === 'text').map(part => part.text).join('')
+      current.text = assistantText(data.message)
       current.interrupted = data.interrupted === true
       turns.set(session, current)
     } else if (type === 'turn/end') {
@@ -465,8 +516,11 @@ export function createSessions(ctx) {
 
   const api = { get, peek, activate, describe, selection, matchesDisplayName, resetModelNames: () => catalogs.clear(), prompt, create, verify,
     goalRef, disarmGoal, pauseGoal, checkGoalStopped, onEnd: (fn, enabled) => observeEnds(ctx, fn, enabled),
-    async checkDescendants(source, stillCurrent, moving) {
-      return checkDescendants(ctx, check(source), stillCurrent, api.observeMembership, moving)
+    async checkMainJobs(source, stillCurrent) {
+      return checkMainJobs(ctx, check(source), stillCurrent)
+    },
+    async checkDescendants(source, stillCurrent) {
+      return checkDescendants(ctx, check(source), stillCurrent, api.observeMembership)
     },
   }
   return api

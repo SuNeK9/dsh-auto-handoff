@@ -84,9 +84,9 @@ async function callTool(ctx, runtime, sid, input, signal) {
   if (result.isError) throw new Error(result.content?.find(c => c.type === 'text')?.text || result.error?.message || '执行失败')
   return result.value
 }
-const handoffTool = { name: 'dsh_handoff', description: '实际操作老Mon会话交接。manual 代办手动交接：暂停时沿用原票，缺回执会请原模型补末行；retry 只重试现有交接，缺回执时只检测末行；status 查状态，continue 继续已完成任务，cancel 停止本次，setAuto 切换自动交接。',
+const handoffTool = { name: 'dsh_handoff', description: '实际操作老Mon会话交接。manual 代办手动交接：暂停时沿用原票，缺回执会请原模型补发单行回执；retry 只重试现有交接，缺回执时只检查最新回复是否仅含一行回执；status 查状态，continue 继续已完成任务，cancel 停止本次，setAuto 切换当前模式下本会话的自动交接或自动续接。',
   parameters: object({ sessionId, action: { type: 'string', enum: ['manual', 'retry', 'status', 'continue', 'cancel', 'setAuto'] }, enabled: { type: 'boolean' } }, ['action']) }
-const settingsTool = { name: 'mon_settings', description: '查询老Mon模块设置。修改时传 patch（键为模块名，值为开关或提示词），沿用设置面板保存流程。',
+const settingsTool = { name: 'mon_settings', description: '查询老Mon模块设置。修改时传 patch，值可为开关、提示词，或正整数步数合格线（minimumSteps）、用户轮数至少（minimumTurns）、步数交接线（handoffStepLimit）与上下文触发交接线（tokenLimit）。自动续接的步数与上下文则分别用 automation.stepLimit 和 automation.tokenLimit。禁止压缩用 nativeCompactionBlocked（默认 true），关闭后按独立正整数 nativeCompactionThreshold 判断，沿用设置面板保存流程。',
   parameters: object({ patch: string('要更新的字段组成的 JSON 对象字符串。不填只查询。') }) }
 const deleteTool = { name: 'mon_delete_session', description: '按主人的明确要求，使用老Mon的删除会话功能永久删除该会话。', parameters: object({ sessionId }) }
 const nameOf = d => `${d.namespace}/${d.method}`
@@ -146,11 +146,11 @@ async function post(handler, path, body, signal) {
 const labels = { idle: '尚未发起', requesting: '正在请求交接', waiting: '已向原会话发送请求，等待模型回复',
   creating: '正在核验并创建新会话', sending: '正在向新会话投递', done: '交接成功，新会话已接收接力消息', paused: '已暂停', cancelled: '已停止', completed: '原任务已完成，未切换会话' }
 function receipt(s) {
-  const status = s.correcting && s.phase === 'waiting' ? '已请原模型补正末行，等待回复' : labels[s.phase]
+  const status = s.correcting && s.phase === 'waiting' ? '已请原模型补正单行回执，等待回复' : labels[s.phase]
   return { sessionId: s.sessionId, phase: s.phase, status, id: s.id, targetId: s.targetId, waitingFor: s.waitingFor,
-    retryReceipt: s.retryReceipt, error: s.error, autoEnabled: s.autoEnabled }
+    retryReceipt: s.retryReceipt, error: s.error, autoEnabled: s.autoEnabled, automationMode: s.automationMode, resumeEnabled: s.resumeEnabled }
 }
-async function handoff({ relay, sessions }, sid, action, enabled, signal) {
+async function handoff({ relay, sessions, control }, sid, action, enabled, signal) {
   const state = () => relay.state(sid)
   if (relay.closed) throw new Error('交接服务已关闭。')
   const initial = state()
@@ -167,6 +167,8 @@ async function handoff({ relay, sessions }, sid, action, enabled, signal) {
   if (!session || session.id !== sid || ['subagent', 'side'].includes(session.header.origin)) throw new Error('仅支持主会话交接。')
   if (relay.records.get(sid) !== previous) return receipt(state())
   if (action === 'setAuto') {
+    if (control) return receipt(await post(control, 'auto-handoff', { action, sessionId: sid, owner: randomUUID(), enabled,
+      automationMode: initial.automationMode, autoRevision: initial.autoRevision }, signal))
     if (!await relay.eligible(sessions.selection(session).model)) throw new Error('当前模型不支持自动交接。')
     signal.throwIfAborted()
     await relay.setAuto(sid, enabled, initial.autoRevision)
@@ -192,7 +194,9 @@ export function resultText(value) {
 }
 
 export function createBotActions(ctx, controls) {
-  return function actions(id, signal, ui) {
+  actions.handoffState = id => controls.relay.state(id)
+  return actions
+  function actions(id, signal, ui) {
     const registry = ctx.get('typert')?.local, gateway = ctx.get('typertGateway'), peer = ctx.connection?.browserPeer
     const runtime = ctx.get('tools')
     const tools = [handoffTool]

@@ -1,6 +1,7 @@
+import { ownStats } from './modules/swarm/stats.js'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
-import { answer, continuation, followupRule, handoffTitle, instructions, projectName, readDocument } from './document.js'
+import { answer, assistantText, continuation, handoffTitle, instructions, projectName, readDocument, receiptRule } from './document.js'
 
 import { modelAllowsAuto } from './bot/policy.js'
 export { modelAllowsAuto }
@@ -33,7 +34,8 @@ const legacyActivityPauses = new Set([
 ])
 const legacyRoundsPause = error => /^\d+ 个子代理或后代未达门槛（[a-zA-Z0-9_-]{1,160}：(?:可核实有效工作仅 \d+\/17 轮|无法核实至少 17 轮有效工作)），(?:一次性原代理无法续接|当前宿主不能保证原代理仅作实质只读审查)，已暂停交接(?:，未重派)?$/.test(error)
 const historicalPause = '历史暂停：旧版活动或 17 轮规则曾拦截本次自动交接；挂载不会补发。只有确认未发出备单请求且后续新的用户工作回合实际达限时，才会重新监测；已投递记录请手动核对或重试。'
-const autoReasons = new Set(['steps', 'context'])
+// 旧票据可能来自轮数触发；新票据只使用上下文或步数。
+const autoReasons = new Set(['steps', 'turns', 'context'])
 const legacyPaused = job => {
   if (!job || job.phase !== 'paused' || job.policy === HANDOFF_POLICY || !autoReasons.has(job.reason) ||
       job.targetId || job.file || job.digest || job.folder || job.sourceSeq != null || job.sourceRevision ||
@@ -68,15 +70,20 @@ export function latestReceipt(source, { id, sessionId, reason, startedSeq }) {
       endSeq = i + 1
     } else if (e.type === 'assistant/message') {
       const { turn, message, interrupted } = e.data ?? {}
-      if (endSeq == null || turn !== turnId || interrupted || (message?.role != null && message.role !== 'assistant') ||
-          (message?.source?.kind != null && message.source.kind !== 'model') ||
-          !Array.isArray(message?.content) || message.content.some(p => p?.type === 'tool-call')) return
-      const text = message.content.filter(p => p?.type === 'text' && typeof p.text === 'string').map(p => p.text).join('')
-      const result = answer(text, id)
-      if (reason === 'manual' && result?.complete && !result.file) return
-      return { result, turnId, endSeq }
+      if (endSeq == null || turn !== turnId || interrupted) return
+      const text = assistantText(message)
+      if (text) return { result: answer(text, id, reason), turnId, endSeq }
+      return
     } else if (['turn/start', 'step/start', 'tool/call', 'tool/result', 'user/message', 'agent/inbox/spliced'].includes(e.type)) return
   }
+}
+
+// 其他会话的报告和目录变化不要求重新备单；同一批中有真实用户输入仍按新输入处理。
+const memberReport = item => ['agent-message', 'subagent-settled', 'team-message', 'local-auto-handoff-child-alert', 'local-auto-handoff-child-review'].includes(item?.source?.kind)
+function memberEvent(e) {
+  if (e?.type === 'user/message') return memberReport(e.data)
+  const items = e?.type === 'agent/inbox/spliced' && e.data?.inserted
+  return Array.isArray(items) && items.some(memberReport) && items.every(m => memberReport(m) || m?.source?.kind === 'runtime-context')
 }
 
 // 仅核对完成后的事件类型，重命名等元数据变动不使已备好的交接单失效。
@@ -85,8 +92,9 @@ export function changedSinceCompletion(source, seq) {
   if (!Number.isSafeInteger(seq) || seq < 0 || source.seq < seq) return true
   for (let i = seq; i < source.seq; i++) {
     const e = source.eventAt(i)
+    if (memberEvent(e)) continue
     if (!e || ['turn/start', 'user/message', 'agent/inbox/spliced', 'assistant/message', 'tool/result'].includes(e.type) ||
-        e.type.startsWith('subagent/') || e.type.startsWith('tool-workflow/')) return true
+        e.type.startsWith('tool-workflow/')) return true
   }
   return false
 }
@@ -96,7 +104,8 @@ function lateUpdates(source, from) {
   let report = false, conflict = false, work = false
   const inspect = item => {
     const kind = item?.source?.kind
-    if (['agent-message', 'subagent-settled', 'team-message', 'job-settled', 'tool-jobs'].includes(kind)) report = true
+    if (memberReport(item)) return
+    if (['job-settled', 'tool-jobs'].includes(kind)) report = true
     else if (kind !== 'runtime-context') conflict = true
   }
   if (from > source.seq) conflict = true
@@ -109,13 +118,14 @@ function lateUpdates(source, from) {
       else e.data.inserted.forEach(inspect)
     } else if (['turn/start', 'assistant/message', 'tool/result'].includes(e.type)) work = true
     else if (e.type === 'job/settled') report = true
-    else if ((e.type === 'goal/change' && e.data?.operation !== 'pause') || e.type === 'job/registered' || /^(subagent|tool-workflow)\//.test(e.type)) conflict = true
+    else if ((e.type === 'goal/change' && e.data?.operation !== 'pause') || e.type === 'job/registered' || e.type.startsWith('tool-workflow/')) conflict = true
   }
   return { report, conflict: conflict || work && !report }
 }
 
 export function limits(raw = {}) {
-  const defaults = { stepLimit: 65, tokenLimit: 240000, timeoutSeconds: 900 }
+  const defaults = { handoffStepLimit: 65, tokenLimit: 240000, timeoutSeconds: 900 }
+  if (raw.handoffStepLimit === undefined && raw.stepLimit !== undefined) raw = { ...raw, handoffStepLimit: raw.stepLimit }
   for (const key of Object.keys(defaults)) {
     const value = raw[key] ?? defaults[key]
     if (!Number.isSafeInteger(value) || value < 1 || (key === 'timeoutSeconds' && value > 86400)) {
@@ -135,12 +145,17 @@ export function metrics({ sessionStats, contextPressure: p }) {
 // another projection here: on Desktop doing so can advance a sibling's cursor.
 export function trigger(session, key, value, seq, config) {
   if (['subagent', 'side'].includes(session.header.origin) || !Number.isInteger(seq) || seq < (session.firstLiveSeq ?? 0)) return
-  if (key !== 'sessionStats' && key !== 'contextPressure') return
+  if (session.header.delegationDepth || !['sessionStats', 'contextPressure'].includes(key) || seq < (session.inheritedEventCount ?? 0)) return
   const event = session.eventAt(seq)
   if (!event || event.seq !== seq) return
   if (key === 'sessionStats') {
-    if (event.type === 'step/end' && count(value?.steps) >= config.stepLimit) return 'steps'
-  } else if (!['turn/end', 'session/header', 'session/fork'].includes(event.type)
+    if (event.type !== 'step/end') return
+    // 同批事件可能已写到这一步之后，分支只算当前投影游标以前的自有步数。
+    const stats = session.inheritedEventCount > 0 || session.header.isSeeded ? ownStats(session, value, seq + 1) : value
+    if (Number.isSafeInteger(stats?.steps) && stats.steps >= config.handoffStepLimit) return 'steps'
+    return
+  }
+  if (!['turn/end', 'session/header', 'session/fork'].includes(event.type)
       && metrics({ contextPressure: value }).tokens >= config.tokenLimit) return 'context'
 }
 
@@ -211,7 +226,8 @@ export class Relay {
     const { tables } = snapshot ?? await this.unit.loadAll()
     // 旧版没有 monitor 表。停止一次交接的 cancelled 票据不是会话关闭偏好。
     for (const [sid, pref] of Object.entries(tables.monitor ?? {})) {
-      if (typeof pref?.enabled !== 'boolean' || typeof pref.revision !== 'string' || !pref.revision) {
+      if (typeof pref?.enabled !== 'boolean' || (pref.resumeEnabled !== undefined && typeof pref.resumeEnabled !== 'boolean') ||
+          typeof pref.revision !== 'string' || !pref.revision) {
         throw new Error('会话自动交接偏好异常，停止加载以避免错误触发')
       }
       this.monitorPrefs.set(sid, pref)
@@ -235,15 +251,20 @@ export class Relay {
 
   autoRevision(sid) { return this.monitorPrefs.get(sid)?.revision ?? 'default' }
 
-  async setAuto(sid, enabled, revision) {
+  resumeEnabled(sid) { return !this.monitorPending.has(sid) && this.monitorPrefs.get(sid)?.resumeEnabled !== false }
+
+  async setAuto(sid, enabled, revision, resume = false) {
+    const name = resume ? '自动续接' : '自动交接'
     if (this.closed || this.deleting.has(sid) || this.records.get(sid)?.phase === 'done') throw new Error('本会话已不可更改')
     if (typeof enabled !== 'boolean' || this.monitorPending.has(sid) || revision !== this.autoRevision(sid)) {
-      throw new Error('本会话自动交接设置已变化，请刷新后重试')
+      throw new Error(`本会话${name}设置已变化，请刷新后重试`)
     }
-    if (enabled === (this.monitorPrefs.get(sid)?.enabled ?? true)) return
+    const current = this.monitorPrefs.get(sid) ?? { enabled: true }
+    const field = resume ? 'resumeEnabled' : 'enabled'
+    if (enabled === (current[field] ?? true)) return
     // 关闭时立即拦截新事件，开启时等落盘再放行。与 jobs 共用一个 KV 写队列。
-    const session = enabled && this.sessions.peek?.(sid)
-    const pref = { enabled, revision: randomUUID() }
+    const session = !resume && enabled && this.sessions.peek?.(sid)
+    const pref = { ...current, [field]: enabled, revision: randomUUID() }
     this.monitorPending.add(sid)
     const write = this.writes.then(async () => {
       await this.unit.putRecord('monitor', sid, pref)
@@ -251,23 +272,25 @@ export class Relay {
       // seq 是下一个事件的编号；连同保存期间发生、尚未送达投影的事件一起跳过。
       if (session && Number.isSafeInteger(session.seq)) this.monitorFrom.set(session, session.seq)
     })
-    this.writes = write.catch(e => this.log('会话自动交接设置保存失败', e))
+    this.writes = write.catch(e => this.log(`会话${name}设置保存失败`, e))
     try { await write }
-    catch { throw new Error('本会话自动交接设置保存失败，请刷新后重试') }
+    catch { throw new Error(`本会话${name}设置保存失败，请刷新后重试`) }
     finally { this.monitorPending.delete(sid) }
   }
 
   state(sessionId) {
     const j = this.records.get(sessionId)
+    const automationMode = this.sessions.automation?.().mode ?? 'handoff'
     return { sessionId, phase: j?.phase ?? 'idle', id: j?.id, reason: j?.reason,
-      autoEnabled: this.monitorPrefs.get(sessionId)?.enabled ?? true, autoRevision: this.autoRevision(sessionId),
+      ...(automationMode === 'resume' && { resumeEnabled: this.monitorPrefs.get(sessionId)?.resumeEnabled !== false }),
+      automationMode, autoEnabled: automationMode === 'handoff' && (this.monitorPrefs.get(sessionId)?.enabled ?? true), autoRevision: this.autoRevision(sessionId),
       handoffPolicy: HANDOFF_POLICY,
       ...(receiptRetry(j) && { retryReceipt: true }),
       ...(j?.correcting && { correcting: true }),
       ...(j?.phase === 'completed' && { directContinue: true }),
       ...(this.settling.has(j) && { waitingFor: this.settling.get(j).reason }),
       owner: j?.owner, error: stateError(j), targetId: j?.targetId,
-      stepLimit: this.config.stepLimit, tokenLimit: this.config.tokenLimit }
+      handoffStepLimit: this.config.handoffStepLimit, tokenLimit: this.config.tokenLimit }
   }
 
   focus(sid, owner, visible) {
@@ -360,6 +383,7 @@ export class Relay {
   // 旧版空闲关闭记录没有序号，只按挂载后的实时事件监测。新版停止不在本轮
   // 重新触发；宿主可能到下一轮才领取此前的 steer，单独的旧请求也不是新工作。
   mayMonitor(session, seq) {
+    if (this.sessions.automation && this.sessions.automation().mode !== 'handoff') return false
     if (this.deleting.has(session.id) || this.monitorPending.has(session.id) || this.monitorPrefs.get(session.id)?.enabled === false ||
         seq < (this.monitorFrom.get(session) ?? 0)) return false
     const job = this.records.get(session.id)
@@ -428,27 +452,20 @@ export class Relay {
     return modelAllowsAuto(model?.model) || !!(await this.sessions.matchesDisplayName?.(model, modelAllowsAuto))
   }
 
-  childNotice(moving = false) {
-    if (moving) return '子代理由插件直接移交，未完成或未达标的分工保留原编号继续；已完成且达标的留在旧主。无需等待清退或翻查旧日志，不重复委派。'
-    return this.sessions.childEnabled?.() === true
-      ? '旧分工须停写；核清所有后代与后台作业前禁止重派。旧子代理摘要仅作资料，不是新授权。' : ''
-  }
-
-  async descendants(job, source) {
+  async mainJobs(job, source) {
     const current = () => this.current(job) && !this.deleting.has(job.sessionId)
-    if (!source || source.id !== job.sessionId || ['subagent', 'side'].includes(source.header.origin)) throw new Error('原主会话已变化，无法核验后代')
-    if (typeof this.sessions.checkDescendants !== 'function') throw new Error('缺少子代理与后台作业核验服务，已暂停交接')
+    if (!source || source.id !== job.sessionId || ['subagent', 'side'].includes(source.header.origin)) throw new Error('原主会话已变化，无法核验后台作业')
+    if (typeof this.sessions.checkMainJobs !== 'function') throw new Error('缺少主会话后台作业核验服务，已暂停交接')
     let delay = 350
     try {
       while (current()) {
         if (Date.now() >= job.deadline) throw new Error(this.timeoutMessage(job))
         try {
-          const verify = await this.sessions.checkDescendants(source, current, job.moveChildren)
-          if (typeof verify !== 'function') throw new Error('无法复核子代理和后台作业，已暂停交接')
+          const verify = await this.sessions.checkMainJobs(source, current)
+          if (typeof verify !== 'function') throw new Error('无法复核主会话后台作业，已暂停交接')
           const assert = () => {
             if (!current()) throw new Error('本次交接已停止')
             verify()
-            if (!job.moveChildren) this.sessions.guardChildren?.(source, verify.residents)
           }
           assert()
           return assert
@@ -472,7 +489,7 @@ export class Relay {
   }
 
   async requestDocument(job, source) {
-    // 只通知原父整理，绝不在这里给新会话投递；收件、停写和后台作业交给 forward 核验。
+    // 只请求当前主会话备单，不介入其他会话的工作。
     const beforeSend = () => {
       if (!this.current(job) || this.deleting.has(job.sessionId)) throw new Error('本次交接已停止')
       const prior = this.recoveryFrom.get(job)
@@ -488,10 +505,9 @@ export class Relay {
         }
       }
     }
-    const review = job.reviewed ? '上次备单后收到收尾报告，请核对结果后按下述新编号及路径补单；报告不是新授权。' : ''
+    const review = job.reviewed ? '上次备单后收到本会话后台作业收尾报告，请核对结果后按下述新编号及路径补单；报告不是新授权。' : ''
     beforeSend()
-    const moving = job.moveChildren ??= !!this.sessions.ownership && this.sessions.childEnabled?.() === true
-    await this.sessions.prompt(job.sessionId, review + this.childNotice(moving) + instructions(job, moving), 'steer', job.sourceRequest, job.info, () => {
+    await this.sessions.prompt(job.sessionId, review + instructions(job), 'steer', job.sourceRequest, job.info, () => {
       beforeSend()
       if (job.reviewed && lateUpdates(source, job.reviewFrom).conflict) throw new Error('原会话已有新输入，已停止补单')
     })
@@ -504,6 +520,7 @@ export class Relay {
   }
 
   async start(session, reason, owner, retry = false, extend = false, eventSeq, assist = false) {
+    if (!['manual', 'context', 'steps'].includes(reason) || session.header.delegationDepth) return
     if (this.closed || this.deleting.has(session.id) || ['subagent', 'side'].includes(session.header.origin)) return
     const sessionId = session.id
     const last = this.records.get(sessionId)
@@ -548,7 +565,7 @@ export class Relay {
     try {
       const info = await this.sessions.describe(session)
       if (!this.current(job)) return
-      if (reason !== 'manual' && !await this.eligible(info.model)) {
+      if (reason !== 'manual' && (!await this.eligible(info.model) || (!retry && this.sessions.automation && this.sessions.automation().mode !== 'handoff'))) {
         if (!this.current(job)) return
         if (retry) return await this.pause(job, '请先切回 6.3 Astra 或 gemini-4-neon-high 再重试')
         clearTimeout(this.timers.get(sessionId))
@@ -574,7 +591,8 @@ export class Relay {
       if (!await this.change(job, {})) return
       if (reread) {
         if (this.sessions.peek && this.sessions.peek(sessionId) !== session) throw new Error('原主会话已变化，请刷新后重试')
-        const receipt = latestReceipt(session, job)
+        // 代办可以接续原自动备单；核对时按原始请求的回执协议，不把新的手动请求当作自动完成。
+        const receipt = latestReceipt(session, last)
         let correct = !receipt?.result
         if (assist && receipt?.result?.file) {
           // 回执已改对而单首行仍是混合编号时，代办仍需原模型纠正。其他核验错误沿用原流程。
@@ -585,12 +603,12 @@ export class Relay {
         if (!correct) return await this.acceptReceipt(job, receipt.result, receipt.turnId, receipt.endSeq)
         if (!assist) return await this.pause(job, missingReceipt, true)
         // 只换本次补发消息的 RPC，保留原交接编号、时间和目标创建请求。
-        const prompt = `主人要求继续手动交接。请核对本次交接单，首行应为 <!-- AUTO_HANDOFF:${job.id} -->。如本次误用了旧编号只纠正编号，保留正文；若尚未保存则按本次原交接要求补齐。不要继续业务工作或派工。保存成功后将下面的路径替换为实际相对路径，原样复制本次完整编号，只回复这一行：\n[AUTO_HANDOFF_READY] ${job.id} HANDOFF.md`
+        const prompt = `主人要求继续手动交接。请核对本次交接单，首行应为 <!-- AUTO_HANDOFF:${job.id} -->。如本次误用了旧编号只纠正编号，保留正文；若尚未保存则按本次原交接要求补齐。不要继续业务工作或派工。原样复制本次完整编号，路径替换为实际写入的相对路径。${receiptRule}\n[AUTO_HANDOFF_READY] ${job.id} HANDOFF.md`
         if (!await this.change(job, { sourceRequest: randomUUID(), retryReceipt: undefined, correcting: true })) return
         const sent = await this.sessions.prompt(sessionId, prompt, 'steer', job.sourceRequest, job.info, () => {
           if (!this.current(job) || this.deleting.has(sessionId)) throw new Error('本次交接已停止')
         })
-        if (sent?.accepted !== true) throw new Error('宿主未确认接收末行补正请求')
+        if (sent?.accepted !== true) throw new Error('宿主未确认接收单行回执补正请求')
         return await this.change(job, { phase: 'waiting' })
       }
       if (extend || job.file) return await this.forward(job)
@@ -610,7 +628,8 @@ export class Relay {
     }
     if (aborted) return this.cancel(sessionId, endSeq)
     if (!prev.info) return
-    const result = answer(text, prev.id)
+    const legacy = prev.reason === 'manual' && text === `[AUTO_TASK_COMPLETED] ${prev.id}`
+    const result = legacy ? { complete: true } : answer(text, prev.id, prev.reason)
     // A steer arriving just past the last step can be consumed next turn.
     if (requestIds && !requestIds.includes(prev.sourceRequest)) return
     if (!result) {
@@ -668,7 +687,9 @@ export class Relay {
 
   async forward(job) {
     const owner = this.sessions.ownership
-    job.moveChildren = !!owner && (job.moveChildren ?? this.sessions.childEnabled?.() === true)
+    // 到实际换窗才读取移植开关，备单本身不冻结分工。
+    job.moveChildren = !!owner && (job.transferred || this.sessions.childEnabled?.() === true)
+    if (!job.moveChildren) delete job.migration
     const release = job.moveChildren && owner.begin(this.sessions.peek(job.sessionId))
     try { return await this.forwardReady(job) }
     finally { if (release) release() }
@@ -697,16 +718,11 @@ export class Relay {
       catch { this.log('未取得旧会话日志版本，本次不允许自动删除该会话') }
     }
     if (!await this.change(job, { retryReceipt: undefined, digest: document?.hash, folder: info.root, isolated: document?.isolated ?? job.isolated, sourceSeq, sourceRevision })) return
-    let verifyDescendants, pendingReport = false
-    try { verifyDescendants = await this.descendants(job, source) }
-    catch (e) {
-      if (e?.code !== 'HANDOFF_REPORT') throw e
-      pendingReport = true
-    }
-    // 只在首次创建前接收原生结算。普通用户输入和已建目标绝不自动重写、重投。
+    let verifyJobs = await this.mainJobs(job, source)
+    // 只处理主会话自己的作业报告，其他会话的消息不触发补单。
     const boundary = job.turnEndSeq ?? job.goalEndSeq ?? job.completedSeq ?? sourceSeq
     const updates = lateUpdates(source, boundary)
-    if (pendingReport || updates.report) {
+    if (updates.report) {
       if (updates.conflict || job.extend || job.targetId || job.reviewed || !document) {
         throw new Error('原会话有新输入或报告，请先核对进度再交接')
       }
@@ -726,7 +742,7 @@ export class Relay {
     }
     if (updates.conflict && !job.extend) throw new Error('原会话已有新输入或报告，请核对进度')
     const checkSource = () => {
-      verifyDescendants()
+      verifyJobs()
       if (job.reason !== 'manual' && this.sessions.selection) {
         const route = this.sessions.selection(source).model
         if (route?.provider !== live.model?.provider || route?.model !== live.model?.model) {
@@ -750,7 +766,7 @@ export class Relay {
       if (!await this.change(job, { sourceSeq: stamp ? seq : sourceSeq, sourceRevision: stamp })) return
     }
     // pauseGoal 可追加 goal/change，创建和最终提交必须使用暂停后的全新证明。
-    if (!job.moveChildren) verifyDescendants = await this.descendants(job, source)
+    verifyJobs = await this.mainJobs(job, source)
     checkSource()
     if (!job.targetId) {
       const targetId = await this.sessions.create(info, job.createRequest)
@@ -767,7 +783,7 @@ export class Relay {
     if (!this.current(job)) return
     // 创建与校验期间可能新有活动。先验证原证明没有失效，再重查不能仅凭本地事件核实的后台作业。
     checkSource()
-    if (!job.moveChildren) verifyDescendants = await this.descendants(job, source)
+    verifyJobs = await this.mainJobs(job, source)
     checkSource()
     // 已登记的单发生变化必须暂停，不能降级为无单或改为请求旧会话重写。
     if (document && (await readDocument(job)).folder !== info.root) throw new Error('交接项目目录已改变')
@@ -781,9 +797,8 @@ export class Relay {
       checkSource()
       if (!await this.change(job, { migration })) return
     }
-    const members = job.migration?.children.map(r => r.id).join('、')
-    const text = continuation(document ? job.id : undefined, job.extend, job.reason, document?.isolated) + this.childNotice(job.moveChildren) +
-      (members ? `直接接管原分工：${members}。` : '') + (job.moveChildren ? `\n${followupRule}` : '')
+    const text = continuation(document ? job.id : undefined, job.extend, job.reason, document?.isolated) +
+      (job.moveChildren ? this.sessions.ownership.notice?.(job.migration) ?? '' : '')
     const receipt = await this.sessions.prompt(job.targetId, text, 'queue', job.targetRequest, info, () => {
       checkSource()
       this.sessions.checkGoalStopped?.(source, job.goalRef)

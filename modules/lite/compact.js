@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { promptModel } from '../swarm/index.js'
 
 // 仅按实际路由 ID 或提供方目录中的真实显示名判断目标模型；不读取用户文本或提示词。
@@ -25,7 +26,7 @@ function blocked() {
   return error
 }
 
-function wrapMethod(object, key, factory, disposers) {
+export function wrapMethod(object, key, factory, disposers) {
   if (!own(object, key)) return false
   const descriptor = Object.getOwnPropertyDescriptor(object, key)
   let proto = object, method = descriptor
@@ -42,66 +43,152 @@ function wrapMethod(object, key, factory, disposers) {
   return true
 }
 
-// 强制开启，不读取 Lite 开关。所有公开入口、0.4 的内部切换/恢复路径和摘要流均在发出前检查。
-export async function installCompression(ctx, sessions) {
+// 与 Basic 的摘要选路保持一致：优先已回答的请求，按精确 provider/model 应用单模型覆盖。
+async function summaryRoute(engine, agent) {
+  const answered = await engine.answeredRoute
+  const target = route(answered?.stateOf(agent.session)) ?? route(agent.session?.requestHeader?.()?.config) ?? route(agent.options)
+  const config = engine.config
+  const policy = config?.modelPolicies?.find(p => p.provider === target?.provider && p.model === target?.model)
+  const provider = policy?.summarizationProvider ?? config?.summarizationProvider
+  const model = policy?.summarizationModel ?? config?.summarizationModel
+  return provider && model ? { provider, model } : target
+}
+
+function permitted(ctx, session, getGate) {
+  try {
+    const gate = getGate?.()
+    if (gate?.blocked !== false || !Number.isSafeInteger(gate.threshold) || gate.threshold < 1 || !session) return false
+    const projections = ctx.sessionProjections
+    const read = projections.getProjections ?? projections.snapshot
+    const snapshot = read.call(projections, session, ['contextPressure'])
+    const pressure = snapshot.values.contextPressure
+    if (snapshot.error || snapshot.meta?.contextPressure?.error || pressure?.error) return false
+    const tokens = pressure.projectedTokens === undefined ? pressure.pressureTokens : pressure.projectedTokens
+    return Number.isSafeInteger(tokens) && tokens >= gate.threshold
+  } catch { return false }
+}
+
+// Cordis 对每次服务读取都可能返回新代理。按原始引擎而非代理或预设名识别同一版本。
+const originalEngine = engine => engine?.[Symbol.for('cordis.original')] ?? engine
+export function compactionFor(ctx, agent) {
+  const presets = ctx.get?.('agentPresets')
+  if (agent?.ctx && presets?.serviceFor) {
+    const local = presets.serviceFor(agent, 'compaction')
+    // 已绑定但未提供压缩的预设不借用其它作用域的引擎。
+    if (local || presets.composedPreset?.(agent.ctx) != null) return originalEngine(local)
+  }
+  return originalEngine(ctx.get ? ctx.get('compaction') : ctx.compaction)
+}
+
+// 全局流与选模监听只安装一份，压缩入口按每个实际引擎安装一次。
+export async function installCompression(ctx, sessions, getGate, resume) {
   if (typeof ctx?.inject !== 'function') return
-  await ctx.inject(['compaction', 'llm'], scope => {
-    const compaction = scope.compaction ?? scope.get?.('compaction')
+  await ctx.inject(['llm'], scope => {
     const llm = scope.llm ?? scope.get?.('llm')
-    const disposers = [], liveRoutes = new WeakMap()
+    if (!llm) return
+    const disposers = [], liveRoutes = new WeakMap(), pendingRoutes = new WeakMap()
+    const engines = new WeakSet(), detach = new Set()
+    const calls = new AsyncLocalStorage()
+    function attach(engine) {
+      const compaction = originalEngine(engine)
+      if (!compaction || engines.has(compaction)) return
+      // 旧版本可由在用会话保留，直到最后一位使用者退出。引擎和插件谁先卸载都要还原方法。
+      const undo = []
+      const reset = () => {
+        detach.delete(off)
+        engines.delete(compaction)
+        for (const dispose of undo.reverse()) dispose()
+      }
+      const off = compaction.ctx?.effect?.(() => reset) ?? reset
+      detach.add(off)
+      engines.add(compaction)
+      guardEngine(compaction, undo)
+    }
+    const bind = agent => attach(compactionFor(scope, agent))
     const remember = payload => {
       const agent = payload?.agent
       if (!agent) return
-      const selected = route(payload.modelSelection) ?? current(agent) ?? route(agent.options)
+      bind(agent)
+      // 0.2 在 pre-step 前已组装本步路由，但事件不带 modelSelection。
+      const selected = route(payload.modelSelection) ?? pendingRoutes.get(agent) ?? current(agent) ?? route(agent.options)
+      pendingRoutes.delete(agent)
       if (selected) liveRoutes.set(agent, selected)
       else liveRoutes.delete(agent)
     }
     // modelSelection 与该步请求共用同一上下文；每步覆盖旧快照，避免切换后沿用旧 header。
+    bind()
+    for (const agent of scope.get?.('agents')?.list?.() ?? []) bind(agent)
     if (typeof scope.on === 'function') {
-      const off = scope.on('agent/pre-step', (payload, next) => { remember(payload); return next() }, { prepend: true })
-      if (typeof off === 'function') disposers.push(off)
-      const assembled = scope.on('system-prompt/assemble', async (_proposed, context, next) => {
+      const listen = (...args) => {
+        const off = scope.on(...args)
+        if (typeof off === 'function') disposers.push(off)
+      }
+      listen('agent/created', ({ agent }) => { bind(agent) })
+      listen('agent-preset/selected', id => { bind(scope.get?.('agents')?.get(id)) })
+      // internal/service 默认只向相同隔离组广播。后注册的预设服务也要在首次调用前接入。
+      listen('internal/service', (key, engine) => { if (key === 'compaction' && engine) attach(engine) }, { global: true })
+      listen('agent/pre-step', (payload, next) => { remember(payload); return next() }, { prepend: true })
+      listen('system-prompt/assemble', async (_proposed, context, next) => {
         const result = await next()
         const selected = route(context?.modelSelection) ?? route(result?.variables)
-        if (context?.agent && selected) liveRoutes.set(context.agent, selected)
+        if (context?.agent) {
+          if (selected) {
+            pendingRoutes.set(context.agent, selected)
+            liveRoutes.set(context.agent, selected)
+          } else pendingRoutes.delete(context.agent)
+        }
         return result
       }, { prepend: true })
-      if (typeof assembled === 'function') disposers.push(assembled)
     }
-    const selectedRoute = agent => liveRoutes.get(agent) ?? current(agent) ?? route(agent?.options) ?? route(agent?.session?.requestHeader?.()?.config)
-    const guard = async (agent, explicit) => await targetRoute(route(explicit) ?? selectedRoute(agent), sessions)
-    const noAuto = original => async function (...args) {
-      if (await guard(args[0], args[1]?.config ?? args[1])) return null
-      return original.apply(this, args)
+    function guardEngine(compaction, undo) {
+      const guard = (key, index, automatic = false) => wrapMethod(compaction, key, original => async function (...args) {
+        const agent = args[index], parent = calls.getStore()
+        if ((key === 'compactRegion' || key === 'compactRange') && resume?.regions.has(this)) return original.apply(this, args)
+        if ((key === 'compactPressure' || key === 'compactIfNeeded' && args[1] === 'pressure') && resume?.active.has(agent)) return null
+        const nested = parent?.active && parent.agent === agent
+        const explicit = automatic && route(args[1]?.config ?? args[1])
+        // 自动路径优先本步已组装路由；手动路径优先最近一次已落地请求路由，不能沿用初始 options。
+        const selected = explicit || (nested && parent.selected) ||
+          (automatic && liveRoutes.get(agent)) || current(agent) ||
+          route(agent?.session?.requestHeader?.()?.config) || route(agent?.options)
+        const gated = (nested && parent.gated) || await targetRoute(selected, sessions) ||
+          await targetRoute(await summaryRoute(compaction, agent), sessions)
+        const call = {
+          agent, session: agent?.session, selected, gated, active: true,
+          lifetime: nested && parent.session === agent?.session ? parent.lifetime : undefined,
+        }
+        call.lifetime ??= call
+        try {
+          if (gated && !permitted(ctx, call.session, getGate)) throw blocked()
+          return await calls.run(call, () => original.apply(this, args))
+        } catch (error) {
+          if (automatic && error?.code === compressionBlockedCode) return null
+          throw error
+        } finally { call.active = false }
+      }, undo)
+      guard('compactIfNeeded', 0, true)
+      guard('compactPressure', 0, true)
+      guard('compactNow', 0)
+      guard('compactRegion', 2)
+      guard('compactRange', 2)
+      guard('summarize', 1)
     }
-    const noManual = original => async function (...args) {
-      if (await guard(args[0])) throw blocked()
-      return original.apply(this, args)
-    }
-    const noRegion = original => async function (...args) {
-      if (await guard(args[2])) throw blocked()
-      return original.apply(this, args)
-    }
-    // compactIfNeeded/compactPressure 覆盖 pressure、overflow、switchedHeader；compactRange 覆盖所有最终写面。
-    wrapMethod(compaction, 'compactIfNeeded', noAuto, disposers)
-    wrapMethod(compaction, 'compactPressure', noAuto, disposers)
-    wrapMethod(compaction, 'compactNow', noManual, disposers)
-    wrapMethod(compaction, 'compactRegion', noRegion, disposers)
-    wrapMethod(compaction, 'compactRange', noRegion, disposers)
-    wrapMethod(compaction, 'summarize', original => async function (...args) {
-      if (await guard(args[1])) throw blocked()
-      return original.apply(this, args)
-    }, disposers)
-    // 防止宿主新增未公开的 compaction 分支绕过服务入口；普通请求和非目标摘要路由原样通过。
+    // 捕获创建迭代器的调用，不按模型或会话 ID 缓存许可。重试可能改道，首次消费时再核实。
     wrapMethod(llm, 'stream', original => function (request, ...args) {
-      if (request?.purpose !== 'compaction') return original.call(this, request, ...args)
-      const self = this
+      if (request?.purpose !== 'compaction' || resume?.requests.has(request)) return original.call(this, request, ...args)
+      const self = this, call = calls.getStore()
       return (async function* () {
-        if (await targetRoute(request, sessions)) throw blocked()
+        const target = await targetRoute(request, sessions)
+        const associated = call?.lifetime?.active && call.session?.id != null && request.sessionId === call.session.id
+        if ((target || (associated && call.gated)) && (!associated || !permitted(ctx, call.session, getGate))) throw blocked()
         yield* original.call(self, request, ...args)
       })()
     }, disposers)
-    scope.effect(() => () => { for (const dispose of disposers.reverse()) dispose() })
+    scope.effect(() => () => {
+      calls.disable()
+      for (const dispose of disposers.reverse()) dispose()
+      for (const off of detach) off()
+    })
   })
 }
 

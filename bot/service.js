@@ -4,6 +4,7 @@ import {
   checkHistory, manageConversation, checkSchedule, sessionAssistant, validSourceId, linkSession, dropSources,
 } from './state.js'
 import { blocked } from './policy.js'
+import { activityLog } from './activity.js'
 import { validDisplayHint } from './model.js'
 import { randomUUID } from 'node:crypto'
 
@@ -167,7 +168,7 @@ export async function createBotService(unit, model, options = {}) {
       }
       const proposal = job.input.scheduled ? undefined : value?.proposal
       const ok = proposal !== undefined || (validText(value, 12000) && value.trim())
-      finish(draft, b, error ?? (value?.missingSource ? errors.source : ok ? undefined : errors.answer), value, now(), proposal)
+      finish(draft, b, error ?? (value?.missingSource ? errors.source : ok ? undefined : errors.answer), value, now(), proposal, jobs.get(job.id)?.activity)
     } else {
       const p = draft.profiles.find(p => p.id === job.id)
       delete p.summarizing
@@ -183,9 +184,16 @@ export async function createBotService(unit, model, options = {}) {
   }
   function launch(job) {
     let phase = job.input.source ? '正在读取关联会话' : '正在准备上下文'
-    let tools = 0, lastTool = ''
+    let tools = 0, lastTool = '', unsubscribe
+    const activity = job.method === 'answer' ? activityLog(now, phase, model.handoffState) : undefined
     const work = request(async signal => {
       const { source, client, ...input } = job.input
+      if (activity && (source || input.targetSession)) {
+        unsubscribe = model.observeAgent?.(source ?? { id: input.targetSession }, state => {
+          if (signal.aborted || closing || !enabled() || jobs.get(job.id) !== work) return
+          activity.native(state)
+        })
+      }
       if (source) {
         input.targetSession = source.id
         try { input.session = await model.excerpt(source, input.prompt, signal) }
@@ -198,8 +206,9 @@ export async function createBotService(unit, model, options = {}) {
       }
       return model[job.method]({ ...input, signal,
         ...(job.method === 'answer' && {
-          progress(label, tool) {
-            if (signal.aborted) return
+          progress(label, tool, detail) {
+            if (signal.aborted || closing || jobs.get(job.id) !== work) return
+            activity.progress(label, tool, detail)
             phase = label
             if (tool) { tools++; lastTool = tool; work.preview = '' }
           },
@@ -209,9 +218,11 @@ export async function createBotService(unit, model, options = {}) {
       })
     }, timeout, job.expiresAt)
     work.requestId = randomUUID()
-    work.progress = () => ({ phase, tools, lastTool })
+    work.activity = activity
+    work.progress = () => ({ phase, tools, lastTool, activity: activity?.snapshot() })
     jobs.set(job.id, work)
     void work.result.then(out => {
+      unsubscribe?.()
       work.channel?.close()
       if (closing || out.cancelled) return
       return serial(async () => {
@@ -360,7 +371,7 @@ export async function createBotService(unit, model, options = {}) {
       const choices = local ? cache?.models ?? [] : await models()
       return await serial(async () => {
         check(!closing && enabled(), '管家服务已关闭。')
-        if (data.action === 'state') return snapshot(state, choices, jobs)
+        if (data.action === 'state') return snapshot(state, choices, jobs, model.handoffState)
         if (source && typeof model.gone === 'function') {
           try { check(!await model.gone(source.id), errors.source) }
           catch { throw new BotServiceError(errors.source) }
@@ -399,18 +410,18 @@ export async function createBotService(unit, model, options = {}) {
             break
           }
           case 'cancelProposal': cancelProposal(bot(), data, now()); break
-          case 'unschedule': unschedule(draft, data.taskId); break
+          case 'unschedule': unschedule(draft, data.taskId, now(), jobs); break
           case 'stop': {
             const b = bot()
             check(b.active && data.requestId && jobs.get(b.id)?.requestId === data.requestId, '本轮已结束，请刷新。')
-            finish(draft, b, errors.stopped, undefined, now())
+            finish(draft, b, errors.stopped, undefined, now(), undefined, jobs.get(b.id)?.activity)
             break
           }
           default: throw new BotServiceError('不支持的管家操作。')
         }
         await save(draft)
         adopt(draft, job)
-        return snapshot(state, choices, jobs)
+        return snapshot(state, choices, jobs, model.handoffState)
       })
     } catch (error) {
       if (error instanceof BotServiceError) throw error
@@ -419,9 +430,10 @@ export async function createBotService(unit, model, options = {}) {
   }
   function close() {
     if (closing) return closing
+    const active = new Map(jobs)
     closing = serial(async () => {
       const draft = structuredClone(state)
-      if (recover(draft, now())) await save(draft)
+      if (recover(draft, now(), active)) await save(draft)
     })
     if (wake !== undefined) clear(wake)
     listing?.cancel()

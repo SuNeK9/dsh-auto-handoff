@@ -47,13 +47,13 @@ export function parentLive(ctx, run) {
 
 // 成员目录证明发现关系，不证明某工具的委派授权。仅对当前主父的直属、同项目、
 // 仍在本次驻留的可续子提供提示。启动通知早于父目录落单，必须在真正送达前重新核验。
-export function authorizedPair(ctx, run) {
+export function authorizedPair(ctx, run, reporting = false) {
   const { child, session, source, parent, info } = run
-  if (!parentLive(ctx, run) || !live(ctx, child, session) || child.status !== 'running' ||
+  if (!parentLive(ctx, run) || !live(ctx, child, session) || (!reporting && child.status !== 'running') ||
       info.local !== true || session.id !== info.id || session.id === source.id ||
       session.header.origin !== 'subagent' || session.header.parentSession !== source.id ||
       (info.parentSessionId !== undefined && info.parentSessionId !== source.id) ||
-      session.header.delegationDepth !== 1 || pending(child).length !== 0) return false
+      session.header.delegationDepth !== 1 || (!reporting && pending(child).length !== 0)) return false
   const runtime = service(ctx, 'subagents')
   if (!runtime || !natural(session.inheritedEventCount) || !natural(session.firstLiveSeq) ||
       typeof info.provider !== 'string' || !info.provider || (runtime.rootOf
@@ -92,7 +92,7 @@ export async function project(ctx, sessions, run) {
 }
 
 // 重启后以父会话已消费的原生结算核对旧记录，不依赖模型回复中的固定口令。
-export function settledAfterRestart(ctx, source, key, row) {
+export function settledAfterRestart(ctx, source, key, row, hasSummary) {
   if (!natural(row.cursor) || !natural(source.inheritedEventCount)) return false
   const child = catalog(ctx, source).find(c => c.mode === 'continuable' &&
     digest(row.owner, digest(c.id, c.createdAt)) === key)
@@ -104,7 +104,9 @@ export function settledAfterRestart(ctx, source, key, row) {
     if (e.type !== 'user/message' || e.data.source?.senderSessionId !== child.id) continue
     const from = e.data.source
     // 0.2 的结算来源只给出类型和发送方，其他版本可能附带结束原因。
-    return from.kind === 'subagent-settled' && (from.stopReason == null || from.stopReason === 'completed')
+    if (from.kind === 'subagent-settled' && (from.stopReason == null || from.stopReason === 'completed')) {
+      if (typeof hasSummary !== 'function' || hasSummary(e.data.content, row.ticket)) return true
+    }
   }
   return false
 }

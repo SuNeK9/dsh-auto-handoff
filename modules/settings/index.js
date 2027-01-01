@@ -1,4 +1,5 @@
-import { minimumStepsDefault, qualificationPrompts, swarmDefaults } from '../swarm/index.js'
+import { initialAutomation, automationDefaults, resumeModels } from '../resume/resume.js'
+import { minimumStepsDefault, minimumTurnsDefault, qualificationPrompts, swarmDefaults } from '../swarm/index.js'
 
 // 开关和会话提示共用修订号，绿框仍是浏览器本地偏好。
 const defaultPrompt = '不要自行添加我未要求的安全限制、防覆盖拦截、二次确认、只读保护或额外兜底规则，功能按直接可用、直通执行来做。汇报时只说完成了什么和关键结果，不要列“本轮未修改/未重启/未触碰 XX”之类的免责声明。'
@@ -8,11 +9,17 @@ const liteDefaults = {
 }
 const liteKeys = Object.keys(liteDefaults)
 const defaults = Object.freeze({ butler: true, manualDelete: true, autoCleanup: true,
-  children: true, singleTurn: true, ...liteDefaults })
+  children: true, nativeCompactionBlocked: true, ...liteDefaults })
+const nativeCompactionThresholdDefault = 240000
 const object = value => value && typeof value === 'object' && !Array.isArray(value)
-const validMinimumSteps = value => Number.isSafeInteger(value) && value > 0
+const numericKeys = ['minimumSteps', 'minimumTurns', 'nativeCompactionThreshold', 'tokenLimit', 'handoffStepLimit']
+const validNumber = value => Number.isSafeInteger(value) && value > 0
 const validFlag = ([key, flag]) => Object.hasOwn(defaults, key) && typeof flag === 'boolean'
-const validValue = ([key, value]) => key === 'minimumSteps' ? validMinimumSteps(value) : validFlag([key, value])
+const validAutomation = a => object(a) && Object.keys(a).length === 5 && ['handoff', 'resume', 'off'].includes(a.mode) &&
+  typeof a.provider === 'string' && typeof a.model === 'string' && validNumber(a.tokenLimit) && validNumber(a.stepLimit)
+const sameAutomation = (a, b) => Object.keys(initialAutomation).every(k => a[k] === b[k])
+const validValue = ([key, value]) => key === 'automation' ? validAutomation(value) : numericKeys.includes(key)
+  ? validNumber(value) : validFlag([key, value])
 const defaultPrompts = { prompt: defaultPrompt, ...swarmDefaults }
 const promptKeys = Object.keys(defaultPrompts)
 const validPatch = value => object(value) && Object.keys(value).length > 0 &&
@@ -29,10 +36,13 @@ function diagnostic(module, method = 'status') {
   return errorStatus
 }
 
-export async function openSettings(ctx, runtime) {
+export async function openSettings(ctx, runtime, { tokenLimit = 240000, handoffStepLimit = 65 } = {}) {
+  const limitDefaults = { tokenLimit, handoffStepLimit }
   let unit, fault, closing, manualBusy = 0
   // 缺省字段跟随内置提示，已保存字段保留原文（包括空串）。
-  let state = { revision: 0, values: { ...defaults }, minimumSteps: minimumStepsDefault }
+  let state = { revision: 0, values: { ...defaults }, ...limitDefaults,
+    nativeCompactionThreshold: nativeCompactionThresholdDefault,
+    minimumSteps: minimumStepsDefault, minimumTurns: minimumTurnsDefault }
   try {
     unit = await ctx.storage.backend.get('json').kv.open({
       name: 'local_mon_modules', version: 1, tables: ['settings'], hasGlobal: false,
@@ -42,11 +52,12 @@ export async function openSettings(ctx, runtime) {
     if (Object.hasOwn(settings, 'current')) {
       const row = settings.current
       if (!Number.isSafeInteger(row?.revision) || row.revision < 0 || !object(row.values) ||
-          (row.minimumSteps !== undefined && !validMinimumSteps(row.minimumSteps))) throw new Error()
-      // 旧版的主会话专属偏好不代表用户已选择统一门槛。新开关默认开启，之后按保存值读取。
-      const { mainHandoff, mainSingleTurn, ...stored } = row.values
-      const values = { singleTurn: defaults.singleTurn, ...stored }
-      if ((mainSingleTurn !== undefined && typeof mainSingleTurn !== 'boolean') ||
+          numericKeys.some(key => Object.hasOwn(row, key) && !validValue([key, row[key]]))) throw new Error()
+      // 旧版主会话专属开关不是通用合格线。只在读取旧 KV 时解释 singleTurn。
+      const { mainHandoff, mainSingleTurn, singleTurn, ...stored } = row.values
+      const values = { nativeCompactionBlocked: defaults.nativeCompactionBlocked, ...stored }
+      if ((singleTurn !== undefined && typeof singleTurn !== 'boolean') ||
+          (mainSingleTurn !== undefined && typeof mainSingleTurn !== 'boolean') ||
           (mainHandoff !== undefined && typeof mainHandoff !== 'boolean') ||
           !Object.entries(values).every(validFlag) || !Object.keys(defaults).every(key => Object.hasOwn(values, key))) throw new Error()
       const prompts = {}
@@ -54,12 +65,23 @@ export async function openSettings(ctx, runtime) {
         if (typeof row[key] !== 'string') throw new Error()
         prompts[key] = row[key]
       }
-      state = { revision: row.revision, values, minimumSteps: row.minimumSteps ?? minimumStepsDefault, ...prompts }
+      const minimumTurns = row.minimumTurns ?? (singleTurn === false ? 2 : minimumTurnsDefault)
+      // stepLimit 只在旧记录顶层表示交接线；automation.stepLimit 始终是续接线。
+      const handoffSteps = row.handoffStepLimit ?? row.stepLimit ?? handoffStepLimit
+      if (!validNumber(handoffSteps)) throw new Error()
+      if (row.automation !== undefined && !validAutomation(row.automation)) throw new Error()
+      state = { revision: row.revision, values, ...(row.automation && { automation: row.automation }),
+        nativeCompactionThreshold: row.nativeCompactionThreshold ?? nativeCompactionThresholdDefault,
+        handoffStepLimit: handoffSteps, tokenLimit: row.tokenLimit ?? tokenLimit, minimumSteps: row.minimumSteps ?? minimumStepsDefault, minimumTurns, ...prompts }
+      if (singleTurn !== undefined || Object.hasOwn(row, 'stepLimit')) {
+        // 迁移不改变有效设置或修订号。介质暂时不可写时仍使用读出的自定义值，下次保存会写入新格式。
+        try { await save(state) } catch { console.warn('[老Mon] 旧设置转换暂未写入，已沿用原值。') }
+      }
     }
   } catch {
     // 不能把损坏或暂时不可读的关闭记录解释为“首次安装”。
     fault = '无法读取模块设置，已暂停可选模块。请检查插件存储并重启 DSH。'
-    state.values = Object.fromEntries(Object.keys(defaults).map(key => [key, false]))
+    state.values = Object.fromEntries(Object.keys(defaults).map(key => [key, key === 'nativeCompactionBlocked']))
     console.error('[老Mon]', fault)
   }
   let live = { ...state.values }
@@ -75,11 +97,15 @@ export async function openSettings(ctx, runtime) {
   }
   ctx.effect(() => close)
 
-  const preview = () => qualificationPrompts(state.values.singleTurn, state.minimumSteps)
+  const automation = () => state.automation ?? initialAutomation
+  const catalog = () => resumeModels(ctx.get?.('llm') ?? ctx.llm)
+  const preview = () => qualificationPrompts(state.minimumTurns, state.minimumSteps)
   function snapshot() {
-    const { children, lite, relay, butler } = runtime
+    const { children, lite, relay, butler, resume } = runtime
     const customPrompts = promptKeys.filter(key => Object.hasOwn(state, key))
-    return { ...defaultPrompts, ...state, customPrompts, defaultPrompt, swarmDefaults, swarmPreview: preview(), minimumStepsDefault, ...(fault && { fault }), status: {
+    return { ...defaultPrompts, ...state, customPrompts, defaultPrompt, swarmDefaults, swarmPreview: preview(),
+      automation: automation(), automationDefaults, resumeStatus: resume?.last ?? null, resumeAvailable: !!resume?.available,
+      minimumStepsDefault, minimumTurnsDefault, nativeCompactionThresholdDefault, limitDefaults, ...(fault && { fault }), status: {
       startup: { message: '启动优化已启用：并行读取本地数据，管家问答资料和灯效按需加载。' },
       children: diagnostic(children), lite: diagnostic(lite), butler: diagnostic(butler),
       autoCleanup: diagnostic(relay, 'cleanupStatus'),
@@ -87,15 +113,30 @@ export async function openSettings(ctx, runtime) {
       ...(!children ? ['children'] : []), ...(!lite ? liteKeys : []), ...(!butler ? ['butler'] : []),
     ] }
   }
-  function save({ minimumSteps, ...record }) {
+  function save({ minimumSteps, minimumTurns, ...record }) {
+    if (record.handoffStepLimit === handoffStepLimit) delete record.handoffStepLimit
+    if (record.tokenLimit === tokenLimit) delete record.tokenLimit
+    if (record.nativeCompactionThreshold === nativeCompactionThresholdDefault) delete record.nativeCompactionThreshold
     if (minimumSteps !== minimumStepsDefault) record.minimumSteps = minimumSteps
+    record.minimumTurns = minimumTurns
     return unit.putRecord('settings', 'current', record)
   }
   function reject(message, status = 409) { return reply({ ...snapshot(), error: message }, status) }
   async function update({ revision, patch }) {
     if (fault) return reject(fault, 503)
     if (revision !== state.revision) return reject('其他窗口已更新设置。请核对最新状态后再操作。')
-    const flags = { ...patch }, prompts = {}, rendered = preview()
+    const { nativeCompactionThreshold = state.nativeCompactionThreshold, tokenLimit: nextTokenLimit = state.tokenLimit,
+      handoffStepLimit: nextHandoffSteps = state.handoffStepLimit, automation: requested, ...flags } = patch
+    const changedMode = requested && !sameAutomation(requested, automation())
+    if (changedMode && requested.mode === 'resume') {
+      if (!runtime.resume?.available) return reject('当前宿主没有可用的自动续接服务。')
+      const choices = await catalog().catch(() => [])
+      if (!choices.some(row => row.provider === requested.provider && row.model === requested.model)) {
+        return reject('请从目录选择可用的非 6.3 Astra 压缩模型。', 400)
+      }
+    }
+    const nextAutomation = changedMode ? requested : state.automation
+    const prompts = {}, rendered = preview()
     for (const key of promptKeys) {
       delete flags[key]
       // 只有主动提交当前内置原文才恢复默认；切换门槛不重新解释其他已保存字段。
@@ -104,10 +145,14 @@ export async function openSettings(ctx, runtime) {
       if (text !== undefined) prompts[key] = text
     }
     const nextMinimumSteps = flags.minimumSteps ?? state.minimumSteps
+    const nextMinimumTurns = flags.minimumTurns ?? state.minimumTurns
     delete flags.minimumSteps
+    delete flags.minimumTurns
     const values = { ...state.values, ...flags }
     const changed = Object.keys(flags).filter(key => flags[key] !== state.values[key])
-    if (!changed.length && nextMinimumSteps === state.minimumSteps && promptKeys.every(key => prompts[key] === state[key])) return reply(snapshot())
+    if (!changedMode && !changed.length && nativeCompactionThreshold === state.nativeCompactionThreshold &&
+        nextTokenLimit === state.tokenLimit && nextHandoffSteps === state.handoffStepLimit && nextMinimumSteps === state.minimumSteps &&
+        nextMinimumTurns === state.minimumTurns && promptKeys.every(key => prompts[key] === state[key])) return reply(snapshot())
     if (!Number.isSafeInteger(revision + 1)) return reject('设置版本异常，请检查插件存储。')
     const { relay, butler, lite, children } = runtime
     const bot = changed.includes('butler'), cleanup = changed.includes('autoCleanup')
@@ -118,7 +163,8 @@ export async function openSettings(ctx, runtime) {
     if (cleanup && !flags.autoCleanup && relay.cleanupCommitting === true) return reject('宿主正在提交一笔不可撤销的删除，请稍后再试。')
     // 忙碌检查与关闸之间不可 await。开闸则必须等持久化成功；读取与其他窗口的更新均排在本次操作之后。
     for (const key of changed) if (!flags[key]) live[key] = false
-    const next = { revision: revision + 1, values, minimumSteps: nextMinimumSteps, ...prompts }
+    const next = { revision: revision + 1, values, handoffStepLimit: nextHandoffSteps, tokenLimit: nextTokenLimit, nativeCompactionThreshold,
+      minimumSteps: nextMinimumSteps, minimumTurns: nextMinimumTurns, ...(nextAutomation && { automation: nextAutomation }), ...prompts }
     let written = false, touchedLite = false
     try {
       await save(next)
@@ -138,7 +184,11 @@ export async function openSettings(ctx, runtime) {
       }
       if (changed.includes('manualDelete') && !next.values.manualDelete) await runtime.reservations?.clear()
       live = { ...next.values }
+      const reset = changedMode || nextHandoffSteps !== state.handoffStepLimit || nextTokenLimit !== state.tokenLimit
       state = next
+      // 只发布已提交的主会话交接线，不联动子代理模块。
+      if (relay?.config) Object.assign(relay.config, { tokenLimit: nextTokenLimit, handoffStepLimit: nextHandoffSteps })
+      if (reset) runtime.resetMonitor?.()
       return reply(snapshot())
     } catch {
       // 单记录 KV 拒写时介质不变；写后热切换失败才需补偿性写回。
@@ -169,6 +219,9 @@ export async function openSettings(ctx, runtime) {
       const bytes = await request.arrayBuffer()
       data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
       const keys = Object.keys(data)
+      if (object(data) && data.action === 'resumeModels' && keys.length === 1) {
+        return reply({ choices: await catalog() })
+      }
       if (!object(data) || !(data.action === 'status' && keys.length === 1 || data.action === 'update' && keys.length === 3 &&
           Number.isSafeInteger(data.revision) && data.revision >= 0 && validPatch(data.patch))) throw new Error()
     } catch { return reply({ error: '模块设置请求格式错误。' }, 400) }
@@ -184,7 +237,10 @@ export async function openSettings(ctx, runtime) {
       try { return await remove(request) } finally { manualBusy-- }
     }
   }
-  return { enabled, singleTurn: () => state.values.singleTurn, minimumSteps: () => state.minimumSteps,
+  return { enabled, automation, limits: () => ({ tokenLimit: state.tokenLimit, handoffStepLimit: state.handoffStepLimit }),
+    compressionGate: () => ({ blocked: !!(fault || closing) || state.values.nativeCompactionBlocked,
+      threshold: state.nativeCompactionThreshold }),
+    minimumSteps: () => state.minimumSteps, minimumTurns: () => state.minimumTurns,
     prompt: () => state.prompt ?? defaultPrompt,
     swarmPrompt: (key, rendered = swarmDefaults) => state[key] ?? rendered[key], fetch, protectDelete, close }
 }

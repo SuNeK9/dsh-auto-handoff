@@ -1,5 +1,6 @@
 import { catalog, id, readProjections, service } from './evidence.js'
-import { meetsMinimum } from '../swarm/index.js'
+import { ownStats, observedStats } from '../swarm/stats.js'
+import { meetsMinimum, requiredTurns } from '../swarm/index.js'
 
 // 0.2–0.4 没有 reparent API。创建头和父目录事件是不可逆的历史，不能改写归档。
 // 当前归属存在已接收的主交接票据里；运行中直接换 Activation 的父、树根和容量槽，
@@ -10,8 +11,8 @@ const relevant = m => ['agent-message','subagent-settled'].includes(m?.source?.k
 const entry = ({ id, createdAt, mode, label, name }) => ({ id, createdAt, mode,
   ...(label != null && { label }), ...(name && { name }) })
 
-function finished(values, turns, steps) {
-  const { subagentTiming: timing, sessionStats: stats, inbox, goal } = values ?? {}
+function finished(values, stats, turns, steps) {
+  const { subagentTiming: timing, inbox, goal } = values ?? {}
   return timing?.lastTurnCompleted === true && !timing.active && mailboxEmpty(inbox) &&
     (goal?.goal ?? goal?.current)?.phase !== 'active' && stats && meetsMinimum(stats, turns, steps)
 }
@@ -31,7 +32,7 @@ function wrap(obj, key, factory, dispose) {
   })
 }
 
-export function installOwnership(ctx, relay, singleTurn) {
+export function installOwnership(ctx, relay, minimumTurns) {
   const owners = new Map(), incoming = new Map(), leaving = new Map(), disposers = []
   const wrapped = new WeakSet()
   function remember(job) {
@@ -156,18 +157,21 @@ export function installOwnership(ctx, relay, singleTurn) {
   async function prepare(source, target) {
     const manager = bind(), query = service(ctx, 'sessionQuery')
     const rows = catalog(ctx, source), parent = ctx.agents.get(source.id)
-    const turns = singleTurn() ? 1 : 2, steps = relay.sessions?.minimumSteps?.()
+    const turns = requiredTurns(minimumTurns()), steps = relay.sessions?.minimumSteps?.()
     const keep = await Promise.all(rows.map(async row => {
       if (row.mode === 'external' || manager?.resident.has(row.id)) return false
       const s = ctx.sessions.get(row.id)
-      if (s) return s.header.parentSession === source.id && ctx.agents.get(row.id)?.status !== 'running' &&
-        finished(readProjections(ctx, s, keys), turns, steps)
+      if (s) {
+        if (s.header.parentSession !== source.id || ctx.agents.get(row.id)?.status === 'running') return false
+        const values = readProjections(ctx, s, keys)
+        return finished(values, ownStats(s, values.sessionStats), turns, steps)
+      }
       const view = await query.observeSession(row.id)
       try {
         if (view.header.origin !== 'subagent' || view.header.parentSession !== source.id || view.header.createdAt !== row.createdAt) {
           throw Error('子代理目录与当前归属不符：' + row.id)
         }
-        return finished(view.projections?.values, turns, steps)
+        return finished(view.projections?.values, await observedStats(view), turns, steps)
       } finally { view[Symbol.dispose]?.() }
     }))
     const children = rows.filter((row, i) => !keep[i] || manager?.resident.has(row.id) ||
@@ -228,5 +232,10 @@ export function installOwnership(ctx, relay, singleTurn) {
     for (const [parent, queue] of leaving) for (const { deliver } of queue) deliver(parent)
     leaving.clear()
   })
-  return { begin, prepare, commit, headerOf }
+  // 只在确有移植成员时告知新主归属，不要求旧主联络、停写或补派。
+  function notice(migration) {
+    const members = migration?.children.map(row => row.id).join('、')
+    return members ? '\n子代理移植：原分工已随原编号转入本会话：' + members + '。工作自动延续，无需重复委派。' : ''
+  }
+  return { begin, prepare, commit, headerOf, notice }
 }

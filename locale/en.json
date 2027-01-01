@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "老Mon插件",
-    "description": "Chinese DSH assistant and main-session handoff (automatic monitoring defaults to on for 6.3 Astra and gemini-4-neon-high; you can stop an individual handoff). Optional child-agent wrap-up and Agent Lite features. Permanent deletion of verified older sessions in the same chain is on by default; turn it off under 老Mon 模块.",
+    "description": "Chinese DSH assistant with three exclusive modes: resume in place, hand off to a new session, or disable both. Per-session switches, selectable summary model and independent context and step thresholds for each mode. Optional child-agent wrap-up and Agent Lite features. Permanent deletion of verified older sessions in the same chain is on by default; turn it off under 老Mon 模块.",
     "detail": "docs/DETAIL.md"
   }
 }

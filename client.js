@@ -60,11 +60,29 @@ window.__ModuleLoader__.load({
 
     function observe(ctx, sessionId, publish, resume, modules) {
       let minimum = modules?.getSnapshot().minimumSteps;
+      let mode = modules?.getSnapshot().automation?.mode, available = modules?.getSnapshot().resumeAvailable;
+      let syncingMode = false;
       const stopRule = modules?.subscribe(() => {
-        const next = modules.getSnapshot().minimumSteps;
-        if (minimum === next) return;
-        minimum = next;
-        if (live && state) update();
+        const next = modules.getSnapshot();
+        const minimumChanged = minimum !== next.minimumSteps;
+        minimum = next.minimumSteps;
+        const nextMode = next.automation?.mode;
+        const changed = nextMode && (mode !== nextMode || (nextMode === 'resume' && available !== next.resumeAvailable));
+        mode = nextMode;
+        available = next.resumeAvailable;
+        if (!live) return;
+        if (!changed) {
+          if (minimumChanged && state) update();
+          return;
+        }
+        // 模式切换时立即撤下旧操作。旧读可抢占；在途写不重发，写完再读新模式。
+        if (!state && pending?.action === 'status') return update();
+        syncingMode = true;
+        failure = autoError = '';
+        if (pending && !['status', 'view'].includes(pending.action)) return update();
+        pending?.controller.abort();
+        pending = undefined;
+        refresh();
       });
       let owner = resume?.sessionId === sessionId && resume.id && resume.owner || crypto.randomUUID();
       const retention = ctx.sessions.retainInfo(sessionId);
@@ -87,17 +105,23 @@ window.__ModuleLoader__.load({
         } catch { /* 不要求浏览器允许存储。 */ }
       }
 
-      function hasSwitch() {
-        return typeof state?.autoEnabled === 'boolean' && typeof state.autoRevision === 'string' && !!state.autoRevision;
+      function resumeMode() {
+        return (syncingMode || !state ? mode : state.automationMode) === 'resume';
+      }
+
+      function hasSwitch(value = state) {
+        const enabled = value?.automationMode === 'resume' ? value.resumeEnabled : value?.autoEnabled;
+        return typeof enabled === 'boolean' && typeof value.autoRevision === 'string' && !!value.autoRevision;
       }
 
       function allowed(action) {
         if (!live || (pending && pending.action !== 'status')) return false;
-        if (action === 'status') return !pending && state?.phase !== 'done';
-        if (!state || failure) return false;
+        if (action === 'status') return !pending && (syncingMode || state?.phase !== 'done');
+        if (!state || failure || syncingMode) return false;
+        if (resumeMode()) return action === 'setAuto' && !autoError && state.phase !== 'done' && state.resumeEligible === true && hasSwitch();
         if (action === 'cancel') return !!state.id && (state.phase === 'paused' || busy.has(state.phase));
         if (state.alwaysMonitor !== true) return false;
-        if (action === 'setAuto') return !autoError && state.autoEligible === true && state.phase !== 'done' && hasSwitch();
+        if (action === 'setAuto') return !autoError && state.automationMode !== 'off' && state.autoEligible === true && state.phase !== 'done' && hasSwitch();
         if (action === 'continue') return state.phase === 'completed' && !!state.id && state.directContinue === true;
         if (action === 'start') return state.phase === 'idle' || state.phase === 'cancelled';
         return action === 'retry' && state.phase === 'paused' && !!state.id;
@@ -113,9 +137,44 @@ window.__ModuleLoader__.load({
           const id = state?.id;
           controls.push({ action, label, title, run: allowed(action) ? () => id === state?.id && run(action) : undefined });
         };
+        // 续接窗口只看最近一次成功续接以来的步数；旧后台没有分段读数时仍用会话步数。
+        const progress = resumeMode() ? state?.resumeProgress : undefined;
+        const windowSteps = progress ? progress.steps : state?.steps;
+        const earlySteps = (state?.autoModel === true || state?.autoEligible === true || state?.resuming === true) && earlyCount(windowSteps, minimum);
+        const projectionOnly = state?.projectionOnly === true && !progress;
+        if (resumeMode()) {
+          const loading = !state || syncingMode;
+          const unsupported = !loading && (!hasSwitch() || typeof state.resumeEligible !== 'boolean');
+          const problem = failure || autoError || (unsupported ? outdated : '');
+          const refreshing = pending?.action === 'status' && (loading || !!problem);
+          const eligible = !loading && !unsupported && phase !== 'done' && state.resumeEligible === true;
+          const checked = eligible && state.resumeEnabled;
+          const action = problem ? 'status' : 'setAuto';
+          const revision = state?.autoRevision;
+          const error = problem ? `${problem} · 点击「自动续接」刷新` : '';
+          const counts = progress ? ` · 本段 ${progress.steps}/${progress.stepLimit} 步，累计 ${progress.turns} 轮 ${progress.totalSteps} 步` : '';
+          const hint = refreshing ? '正在刷新本会话自动续接设置'
+            : problem ? error : loading ? '正在读取本会话自动续接设置'
+            : saving ? '正在保存本会话自动续接设置'
+            : phase === 'done' ? '本会话已交接，不能更改自动续接设置。'
+            : state.resumeAvailable === false ? '当前会话预设没有可用的续接服务。'
+            : !eligible ? '仅在线的 6.3 Astra 主会话可使用此开关。'
+            : (checked ? '已开启，点击关闭本会话自动续接' : '已关闭，到线也不会自动续接，点击开启') + counts;
+          const runAction = allowed(action) ? () => resumeMode() && state?.autoRevision === revision && run(action) : undefined;
+          return publish({
+            resume: true, hint, monitor: checked && !problem, earlySteps, projectionOnly, switched,
+            // 续接始终只占一个按钮，写入与刷新由按钮自身反馈，不插入状态文字。
+            restricted: !eligible && !problem, compact: true, busy: false, status: hint, error,
+            controls: [{ action, label: '自动续接', title: hint, checked, saving: saving || refreshing, run: runAction }],
+          });
+        }
+        if (!state || syncingMode) {
+          if (failure) button('status', '刷新', '重新读取会话状态');
+          return publish({ status: failure ? '同步失败' : '同步中', error: failure, earlySteps: false, controls });
+        }
         const missingReceipt = phase === 'paused' && state.error === '旧会话未返回本次交接就绪标记，请检查回复';
         const retryReceipt = missingReceipt || (phase === 'paused' && state.retryReceipt === true);
-        if (phase === 'paused') button('retry', '重试', retryReceipt ? '重新核对当前会话最新回复的末行，不重新请求备单' : '重试本次交接');
+        if (phase === 'paused') button('retry', '重试', retryReceipt ? '核对最新回复是否只有一行回执，不重新请求备单' : '重试本次交接');
         else if (phase === 'completed') button('continue', '继续任务', state.directContinue ? '直接打开同项目新会话，不向旧对话发消息；未说明新需求时先询问' : outdated);
         else if (phase === 'done') {
           const target = state.targetId;
@@ -127,36 +186,35 @@ window.__ModuleLoader__.load({
             } });
           }
         } else button('start', '立即交接', '开新会话接续当前项目，任务已完成也会交接成果');
-        const source = { steps: '步数达到上限', context: '上下文达到上限', manual: '手动交接' }[state?.reason];
-        const supported = !legacy && state?.autoEligible === true && phase !== 'done';
-        const restricted = !legacy && state?.autoEligible === false && phase !== 'done';
+        const source = { context: '已达到上下文触发交接线', steps: '已达到步数交接线', manual: '手动交接' }[state.reason];
+        const supported = !legacy && state.automationMode !== 'off' && state.autoEligible === true && phase !== 'done';
+        const restricted = !legacy && (state.automationMode === 'off' || state.autoEligible === false) && phase !== 'done';
         const monitor = !failure && !autoError && supported && state.autoEnabled !== false;
         if (!failure && !autoError && (supported || restricted) && hasSwitch()) {
           const { autoRevision } = state;
-          const title = restricted ? '仅 6.3 Astra 或 gemini-4-neon-high 可自动交接，仍可手动交接'
+          const title = state.automationMode === 'off' ? '自动模式已全部关闭，可在设置 → 老Mon 模块切换。'
+            : restricted ? '仅 6.3 Astra 或 gemini-4-neon-high 可自动交接，仍可手动交接'
             : saving ? '正在保存本会话自动交接设置'
-            : monitor ? '已开启，点击关闭本会话后续自动交接，不停止本次交接'
+            : monitor ? '已开启，达到上下文触发交接线或步数交接线时自动交接。点击关闭本会话后续自动交接，不停止本次交接'
             : '已关闭，点击恢复自动监测，不会立即交接';
           controls.push({ action: 'setAuto', label: '自动交接', checked: monitor, saving, title,
-            run: allowed('setAuto') ? () => state?.autoRevision === autoRevision && run('setAuto') : undefined });
+            run: allowed('setAuto') ? () => !resumeMode() && state?.autoRevision === autoRevision && run('setAuto') : undefined });
         }
         if (failure && phase !== 'done') button('status', '刷新', '重新读取交接状态');
         else if (busy.has(phase) || phase === 'paused') {
           button('cancel', '停止本次交接', '只停止当前接力，不撤回已发送的请求，不改变自动交接开关');
         }
         if (autoError && !failure) button('status', '刷新', '核对本会话自动交接设置');
-        const hint = phase === 'idle' ? (autoError || (monitor ? '步数或上下文达到任一上限时自动交接'
+        const hint = phase === 'idle' ? (autoError || (monitor ? '达到上下文触发交接线或步数交接线时自动交接'
+          : state.automationMode === 'off' ? '自动模式已全部关闭，仍可手动交接'
           : supported ? '本会话已关闭自动交接，仍可手动交接' : '仅 6.3 Astra 或 gemini-4-neon-high 主会话自动交接，仍可手动交接'))
           : phase === 'done' && state.targetId ? `已交接至会话 ${state.targetId}`
           : phase === 'completed' ? '原任务已完成，还要加功能请点“继续任务”'
           : phase === 'cancelled' ? '已停止本次交接，自动交接设置未变'
           : state?.waitingFor || source;
         const upgrade = (legacy && phase !== 'done') || (phase === 'completed' && !state.directContinue) || (supported && !hasSwitch());
-        // 只用本会话状态中确认过的累计步数。未知读数不能按第 0 步处理。
-        const earlySteps = state?.autoEligible === true && earlyCount(state.steps, minimum);
         publish({
-          hint, monitor, earlySteps, retryReceipt,
-          projectionOnly: state?.projectionOnly === true, restricted, switched,
+          hint, monitor, earlySteps, retryReceipt, projectionOnly, restricted, switched,
           status: sending ? ({ cancel: '正在停止', continue: phases.creating }[pending.action] || '正在请求交接')
             : failure && phase !== 'done' ? '同步失败' : state?.waitingFor ? '等待收尾' : phase === 'idle' && !monitor ? '未监测' : phases[phase] || '同步中',
           compact: !failure && !sending && phase === 'idle',
@@ -178,8 +236,10 @@ window.__ModuleLoader__.load({
           catch { /* 断线不触发导航或交接。 */ }
           finally {
             clearTimeout(timeout);
-            pending = undefined;
-            keepViewed();
+            if (pending?.controller === controller) {
+              pending = undefined;
+              keepViewed();
+            }
           }
         }, 15000);
       }
@@ -190,23 +250,29 @@ window.__ModuleLoader__.load({
         // 写操作抢占尚未完成的旧读；即便传输未响应 abort，也不让迟到的结果覆盖新状态。
         pending?.controller.abort();
         const controller = new AbortController();
+        const isResume = resumeMode();
         pending = { action, controller };
         const timeout = setTimeout(() => controller.abort(), 15000);
         controller.signal.addEventListener('abort', () => clearTimeout(timeout), { once: true });
-        if (action !== 'status' || failure || !state) update();
+        if (action !== 'status' || failure || autoError || syncingMode || !state) update();
         try {
-          const binding = action === 'setAuto' ? { enabled: !state.autoEnabled, autoRevision: state.autoRevision }
+          const binding = action === 'setAuto' ? { autoRevision: state.autoRevision, ...(isResume
+            ? { automationMode: 'resume', enabled: !state.resumeEnabled } : { enabled: !state.autoEnabled }) }
             : action === 'continue' ? { completedId: state.id }
             : ['retry', 'cancel'].includes(action) ? { jobId: state.id } : {};
           const result = await request({ sessionId, action, owner, ...binding, active: active(), viewing: true }, controller.signal);
           if (!live || pending?.controller !== controller) return;
           controller.signal.throwIfAborted();
-          if (action === 'setAuto' && (result.autoEnabled !== binding.enabled || !result.autoRevision || result.autoRevision === binding.autoRevision)) {
+          if (action === 'status') syncingMode = false;
+          if (action === 'setAuto' && (!hasSwitch(result) || result.autoRevision === binding.autoRevision || (isResume
+            ? result.automationMode !== 'resume' || result.resumeEnabled !== binding.enabled || typeof result.resumeEligible !== 'boolean'
+            : result.automationMode === 'resume' || result.automationMode === 'off' || result.autoEnabled !== binding.enabled))) {
             throw new Error('后台未返回新的开关状态，请刷新后核对');
           }
           if (action === 'setAuto' || action === 'cancel') {
             // 这两种回执只返回控制状态，不再读取步数；正常轮询含 null 时仍须清掉旧读数。
             if (!Object.hasOwn(result, 'steps')) result.steps = state?.steps;
+            if (result.automationMode === 'resume' && !Object.hasOwn(result, 'resumeProgress')) result.resumeProgress = state?.resumeProgress;
           }
           if (result.autoEligible === undefined && ['cancel', 'continue'].includes(action)) result.autoEligible = state?.autoEligible;
           const observedId = resume?.id ?? (busy.has(state?.phase) ? state.id : undefined);
@@ -217,27 +283,28 @@ window.__ModuleLoader__.load({
           state = result;
           failure = autoError = '';
           // done 为终态，不再轮询；失焦或已导航时也不在稍后抢回视图。
-          if (follow && state.phase === 'done' && state.owner === owner && active()
+          if (!resumeMode() && follow && state.phase === 'done' && state.owner === owner && active()
               && typeof state.targetId === 'string' && state.targetId.trim() && state.targetId !== sessionId) {
             await ctx.uiWorkspace.openSession(state.targetId);
           }
         } catch (error) {
           if (!live || pending?.controller !== controller) return;
-          if (state?.phase === 'done') {
+          if (state?.phase === 'done' && !syncingMode && !resumeMode()) {
             failure = `未能自动切换，请手动打开会话 ${state.targetId}`;
           } else {
-            if (action === 'status') state = state && { ...state, steps: null, projectionOnly: false };
-            const message = controller.signal.aborted ? '交接状态请求超时' : String(error?.message || error);
+            if (action === 'status') state = state && { ...state, steps: null, resumeProgress: undefined, projectionOnly: false };
+            const message = controller.signal.aborted ? (isResume ? '续接状态请求超时' : '交接状态请求超时') : String(error?.message || error);
             const prefix = { start: '发起交接', continue: '继续任务', retry: '重试交接', cancel: '停止本次交接' }[action];
-            if (action === 'setAuto') autoError = `自动交接设置未确认：${message}`;
+            if (action === 'setAuto') autoError = `${isResume ? '自动续接' : '自动交接'}设置未确认：${message}`;
             else failure = prefix ? `${prefix}未确认：${message}` : message;
           }
         } finally {
           clearTimeout(timeout);
           if (live && pending?.controller === controller) {
             pending = undefined;
-            update(action === 'setAuto' && !autoError && !failure && state?.autoEligible === true);
-            if (state?.phase !== 'done') {
+            if (syncingMode && action !== 'status') return refresh();
+            update(action === 'setAuto' && !autoError && !failure && (isResume ? state?.resumeEligible : state?.autoEligible) === true);
+            if (syncingMode || state?.phase !== 'done') {
               const delay = failure || !active() ? 6000 : !busy.has(state?.phase) ? 2500 : action === 'continue' ? 120 : 1000;
               timer = setTimeout(refresh, delay);
             } else keepViewed();
@@ -267,6 +334,26 @@ window.__ModuleLoader__.load({
     const frameShape = `border-radius:19px;
       @supports (corner-shape:superellipse(1.45)) { border-radius:26px; corner-shape:superellipse(1.45); }`;
     const windowStyle = `
+      .mon-resume-line {
+        --mon-jade: #10b978;
+        color: color-mix(in srgb, var(--mon-jade) 60%, var(--dsw-alias-label-primary, CanvasText));
+        display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 0; box-sizing: border-box;
+        user-select: none;
+      }
+      .mon-resume-line::before, .mon-resume-line::after {
+        content: ''; flex: 1 1 0; height: 1px;
+        background: linear-gradient(to right, transparent, #10b97869 45%, var(--mon-jade));
+      }
+      .mon-resume-line::after { transform: scaleX(-1); }
+      .mon-resume-line > span {
+        border: 1px solid #10b97859; background: #10b97812; border-radius: 99px;
+        box-shadow: 0 0 12px #10b97812; padding: 0 10px 0 12px;
+        font: 600 12px/20px system-ui, sans-serif; font-variant-numeric: tabular-nums;
+        white-space: nowrap; letter-spacing: 2px;
+      }
+      @media (forced-colors: active) {
+        .mon-resume-line::before, .mon-resume-line::after { border-top: 1px solid CanvasText; }
+      }
       @media (forced-colors:none) {
         div:has(> [data-shell-overlay]) { ${frameShape} }
         div:has(> [data-shell-overlay])::after { content:''; position:absolute; inset:0; pointer-events:none;
@@ -458,6 +545,10 @@ window.__ModuleLoader__.load({
         box-shadow:inset 0 1px 0 #ffffff3d,inset 0 -2px 3px #0002,0 2px 5px #0002;
         transition:background-color .29s ease, filter .18s, transform .32s cubic-bezier(.2,1.6,.4,1); }
       .dsh-auto-handoff button.ah-auto[aria-pressed=true] { --ah-fill:#087b50; }
+      .dsh-auto-handoff[data-unconfirmed] { --ah-glow:#8491a0; }
+      .dsh-auto-handoff[data-unconfirmed] button.ah-auto { --ah-fill:#586576; }
+      .dsh-auto-handoff button.ah-auto[aria-busy=true] { cursor:progress; }
+      .dsh-auto-handoff[data-resume] button.ah-auto[aria-busy=true] .ah-sheen { box-shadow:inset 0 -3px 0 #fff9; }
       /* 两道宽度和强度不同的高光从文字下方穿过，轮询不重启动画。 */
       .dsh-auto-handoff .ah-sheen, .dsh-auto-handoff button.ah-auto::after {
         content:''; position:absolute; pointer-events:none; z-index:-1; inset:-1px; border-radius:inherit; }
@@ -557,20 +648,27 @@ window.__ModuleLoader__.load({
       }
       return { getSnapshot, subscribe, change, close() { window.removeEventListener('storage', sync); listeners.clear(); } };
     }
-    const windowGreen = glowPreference('@local/dsh-auto-handoff:show-glow');
-    const sidebarGreen = glowPreference('@local/dsh-auto-handoff:sidebar-green');
-    const subscribeGlow = windowGreen.subscribe;
-    function useGlow(store = windowGreen) {
+    const glowStores = {
+      handoff: glowPreference('@local/dsh-auto-handoff:show-glow'),
+      resume: glowPreference('@local/dsh-auto-handoff:resume-glow'),
+      sidebar: glowPreference('@local/dsh-auto-handoff:sidebar-green'),
+    };
+    const subscribeGlow = glowStores.handoff.subscribe;
+    function useGlow(store) {
       return React.useSyncExternalStore?.(store.subscribe, store.getSnapshot) ?? store.getSnapshot();
     }
-    function GlowSettings({ minimum = defaultSteps } = {}) {
-      const frame = useGlow(), rows = useGlow(sidebarGreen);
-      const toggle = (label, hint, checked, onChange, css) => h('label', null,
-        h('span', null, label, h('small', null, hint)),
-        h('input', { type: 'checkbox', role: 'switch', className: `mon-toggle ${css}`, 'aria-label': label, checked, onChange }));
-      return h(React.Fragment, null,
-        toggle('显示交接绿框', `仅控制当前窗口的自动交接绿光。6.3 Astra 或 gemini-4-neon-high 累计 0–${minimum} 步时始终显示红光。`, frame, windowGreen.change, 'ah-glow-toggle'),
-        toggle('显示侧栏绿框', `为累计满 ${minimum + 1} 步的 6.3 Astra 或 gemini-4-neon-high 会话显示常亮绿框。关闭不影响侧栏红框或自动交接。`, rows, sidebarGreen.change, 'ah-sidebar-toggle'));
+    function GlowSettings({ minimum = defaultSteps, target }) {
+      const preference = glowStores[target];
+      const sidebar = target === 'sidebar';
+      const title = { sidebar: '显示侧栏绿框', handoff: '显示交接绿框', resume: '显示续接绿框' }[target];
+      const hint = sidebar
+        ? `为累计满 ${minimum + 1} 步的 6.3 Astra 或 gemini-4-neon-high 会话显示常亮绿框。关闭不影响侧栏红框或自动模式。`
+        : target === 'resume'
+        ? `每次续接后，本段 0–${minimum} 步始终显示红框。第 ${minimum + 1} 步起，本会话开启自动续接时显示窗口绿框。隐藏绿框不影响续接或红框。`
+        : `仅控制当前窗口的自动交接绿光。6.3 Astra 或 gemini-4-neon-high 累计 0–${minimum} 步时始终显示红光。`;
+      return h('label', null, h('span', null, title, h('small', null, hint)),
+        h('input', { type: 'checkbox', role: 'switch', className: `mon-toggle ${sidebar ? 'ah-sidebar-toggle' : 'ah-glow-toggle'}`,
+          'aria-label': title, checked: useGlow(preference), onChange: preference.change }));
     }
 
     // 所有循环动画共享文档时间原点。隐藏时不用绘制或跑定时器，重挂时首帧直接追上当前相位。
@@ -603,8 +701,7 @@ window.__ModuleLoader__.load({
       glowClients.clear();
       glowClock?.dispose();
       glowClock = undefined;
-      windowGreen.close();
-      sidebarGreen.close();
+      for (const store of Object.values(glowStores)) store.close();
     }
     const alignedAt = new WeakMap();
     function onButtonAnimation({ animationName, currentTarget }) {
@@ -1043,27 +1140,28 @@ window.__ModuleLoader__.load({
       React.useEffect(() => group && inConversation ? watchReflections(group) : undefined, [group, inConversation]);
       React.useEffect(() => watchHandoff(sessionId, setView), [sessionId, watchHandoff]);
       const auto = view?.controls.find(c => c.checked !== undefined);
-      const green = useGlow();
+      const green = useGlow(view?.resume ? glowStores.resume : glowStores.handoff);
       const early = view?.earlySteps === true;
-      const showGlow = inConversation && (early || (green && auto?.checked));
+      const showGlow = inConversation && (early || (green && view?.monitor && auto?.checked));
       React.useEffect(() => showGlow ? lightFrame(early) : undefined, [showGlow, early]);
       if (!view) return null;
-      return h('div', { className: 'dsh-auto-handoff', role: 'group', 'aria-label': '自动交接', 'data-auto': auto?.checked,
+      return h('div', { className: 'dsh-auto-handoff', role: 'group', 'aria-label': view.resume ? '自动续接' : '自动交接', 'data-auto': auto?.checked,
+        'data-resume': view.resume ? '' : undefined, 'data-unconfirmed': view.resume && view.error ? '' : undefined,
         ref: bindGroup, onAnimationStart: onButtonAnimation },
         h('style', null, style),
         view.busy && !view.compact && h('progress', { 'aria-label': view.status }),
         !view.compact && h('span', { role: 'status', title: view.hint, 'aria-description': view.hint }, view.status),
         ...view.controls.flatMap(({ action, label, title, run, checked, saving }) => {
-          const props = { key: action === 'continue' ? '立即交接' : label, type: 'button', title, 'aria-description': title, disabled: !run, onClick: run };
+          const props = { key: action === 'continue' ? '立即交接' : label, type: 'button', title: view.resume && saving ? undefined : title, 'aria-description': title, disabled: !run, onClick: run };
           if (action === 'retry' && view.retryReceipt) return [h('button', props, label),
-            h('small', { key: 'receipt-hint', className: 'ah-receipt-hint' }, '请让模型输出末行信息')];
+            h('small', { key: 'receipt-hint', className: 'ah-receipt-hint' }, '请让模型只回复一行回执')];
           if (action === 'start' || action === 'continue') props.className = 'ah-start';
           if (checked === undefined) return h('button', props, label);
           const className = `ah-auto${view.switched ? ' ah-ack' : ''}${view.restricted ? ' ah-legacy' : ''}`;
           return h('button', { ...props, className, 'aria-pressed': checked, 'aria-busy': saving,
             'aria-disabled': !run, disabled: !run && !saving }, h('span', { className: 'ah-sheen', 'aria-hidden': true }), label);
         }),
-        view.error && h('span', { role: 'alert', title: view.error }, view.error));
+        !view.resume && view.error && h('span', { role: 'alert', title: view.error }, view.error));
     }
 
     function Decoration({ sessionId, useSession, useSessionRetainInfo, watchHandoff, catalog, panel }) {
@@ -1328,10 +1426,11 @@ window.__ModuleLoader__.load({
                 const next = await post({ action: 'progress', ...route });
                 if (!current()) return;
                 if (!next.busy) { close(); void refresh(); return; }
-                const { preview: text, phase, tools, lastTool } = next;
+                const { preview: text, phase, tools, lastTool, activity } = next;
                 const prev = channel.latest;
-                if (!prev || prev.text !== text || prev.phase !== phase || prev.tools !== tools || prev.lastTool !== lastTool) {
-                  channel.latest = { id: requestId, text, phase, tools, lastTool };
+                if (!prev || prev.text !== text || prev.phase !== phase || prev.tools !== tools || prev.lastTool !== lastTool ||
+                    prev.activity?.revision !== activity?.revision || prev.activity?.handoff?.label !== activity?.handoff?.label) {
+                  channel.latest = { id: requestId, text, phase, tools, lastTool, activity };
                   for (const show of channel.previews) show(channel.latest);
                 }
                 if (client && next.ui) {
@@ -1915,7 +2014,7 @@ window.__ModuleLoader__.load({
       const { data, saving, error, fallback, selected, chatRequest } = React.useSyncExternalStore(store.subscribe, store.getSnapshot);
       const [tab, switchTab] = React.useState(settingsOnly ? '设置' : '对话');
       const [adding, setAdding] = React.useState(false), [diy, setDiy] = React.useState(false);
-      const busy = data?.bots.some(b => b.busy) || data?.profiles.some(p => p.summarizing);
+      const busy = data?.bots.some(b => b.busy || b.activities?.some(a => a?.handoff?.pending)) || data?.profiles.some(p => p.summarizing);
       const nextAt = data?.tasks.filter(t => !t.error || t.repeat !== 'once').reduce((m, t) => Math.min(m, t.at), Infinity);
       React.useEffect(() => {
         const refresh = () => { if (!document.hidden) void store.refresh(); };
@@ -2169,17 +2268,37 @@ window.__ModuleLoader__.load({
     function useBotDraft(store, id, active) {
       React.useLayoutEffect(() => { if (active) return store.protect(id); }, [store, id, active]);
     }
-    function BotProgress({ start, phase, tools, lastTool }) {
+    function Activity({ activity }) {
+      if (!activity) return null;
+      const { agent, events, result, handoff, ms, models } = activity;
+      const status = { completed: '管家已完成回复', failed: '管家回复失败或中断', cancelled: '管家回复已取消' }[result];
+      const duration = ms => (ms / 1000).toFixed(1) + ' 秒';
+      const counts = agent && [agent.turn != null && '第 ' + agent.turn + ' 轮', agent.step != null && '第 ' + agent.step + ' 步',
+        agent.steps != null && '累计 ' + agent.steps + ' 步', agent.turns != null && '累计 ' + agent.turns + ' 轮'].filter(Boolean).join(' · ');
+      return h('div', { className: 'mb-activity' },
+        status && h('strong', null, status + ' · ' + duration(ms)),
+        agent && h('div', null, '关联 Agent · ' + agent.label + (counts ? ' · ' + counts : '')),
+        handoff && h('div', null, '交接 · ' + handoff.label),
+        events.length > 0 && h('details', null,
+          h('summary', null, '活动记录 · ' + models + ' 次管家模型请求 · 最近 ' + events.length + ' 条'),
+          h('ol', null, ...events.map((e, i) => h('li', { key: i }, h('time', null, duration(e.ms)), e.source + ' · ' + e.label)))));
+    }
+    function BotProgress({ start, phase, tools, lastTool, activity }) {
       const [now, setNow] = React.useState(Date.now);
       React.useEffect(() => {
         const timer = setInterval(() => setNow(Date.now()), 1000);
         return () => clearInterval(timer);
       }, []);
       const elapsed = Math.max(0, Math.floor((now - start) / 1000));
+      const latest = activity?.events.at(-1);
+      if (latest) {
+        const current = latest.source + ' · ' + latest.label;
+        phase = now - start - latest.ms >= 8000 ? '等待新事件 · 上次：' + current : current;
+      }
       const tool = tools ? `第 ${tools} 次调用 · ${lastTool}` : '';
       return h('div', { className: 'mb-progress', title: [phase, tool].filter(Boolean).join(' · ') },
         h('span', { className: 'mb-pulse', 'aria-hidden': true }),
-        h('strong', { role: 'status' }, phase),
+        h('strong', { role: 'status', className: 'mb-ellipsis' }, phase),
         tool && h('span', { className: 'mb-ellipsis' }, tool),
         h('span', { className: 'mb-elapsed' }, elapsed + ' 秒'));
     }
@@ -2190,7 +2309,7 @@ window.__ModuleLoader__.load({
       const submitting = asking?.id === bot.id;
       return h('div', { className: 'mb-row mb-history' },
         bot.busy || submitting ? h(BotProgress, { start: submitting ? asking.at : bot.messages.at(-1)?.at,
-          phase: bot.busy ? progress?.phase || '正在处理请求' : '正在发送', tools: progress?.tools, lastTool: progress?.lastTool })
+          phase: bot.busy ? progress?.phase || '正在处理请求' : '正在发送', tools: progress?.tools, lastTool: progress?.lastTool, activity: progress?.activity })
           : profile.summarizing && h('small', null, reason),
         btn('清空聊天记录', () => store.manage(bot, 'clearHistory'), { disabled: !!reason, title: reason || '仅清空「' + bot.name + '」的聊天记录', 'aria-haspopup': 'dialog' }));
     }
@@ -2217,7 +2336,8 @@ window.__ModuleLoader__.load({
       const edit = store.edits.get(bot.id);
       const pending = sending || reading || saving || !!edit;
       const cannotSee = !ready?.vision && files.some(f => f.type === 'image');
-      const progress = bot.busy && partial?.id === bot.requestId ? partial : null;
+      const progress = bot.busy ? (partial?.id === bot.requestId && partial &&
+        (partial.activity?.revision ?? 0) >= (bot.activity?.revision ?? 0) ? partial : bot) : null;
       const preview = progress?.text ?? bot.preview;
       const update = patch => {
         const next = { ...draft, ...patch };
@@ -2229,7 +2349,7 @@ window.__ModuleLoader__.load({
       React.useLayoutEffect(() => {
         if (follow.current || !bot.messages.length) bottom();
         if (!bot.busy) setPartial(null);
-      }, [bot.messages.length, bot.messages.at(-1)?.at, bot.busy, preview, !!task]);
+      }, [bot.messages.length, bot.messages.at(-1)?.at, bot.busy, preview, progress?.activity?.revision, !!task]);
       React.useLayoutEffect(() => {
         const n = input.current;
         if (n) { n.style.height = 'auto'; n.style.height = n.scrollHeight + 'px'; }
@@ -2313,6 +2433,7 @@ window.__ModuleLoader__.load({
               !mine && h('header', { className: 'mb-row' }, h(BotFace, { avatar: bot.avatar, fallback, size: 26 }), h('strong', null, bot.name)),
               m.files?.length > 0 && h(Files, { files: m.files, store, botId: bot.id, renderFactorySlot }),
               mine ? h('div', { className: 'mb-plain' }, m.text) : h(Answer, { text: m.text, renderFactorySlot }),
+              h(Activity, { activity: bot.activities?.[i] }),
               h('footer', { className: 'mb-row' }, h('small', null, dateLabel(m.at)), h(Copy, { text: m.text }),
                 mine && !task && iconButton('edit', '编辑', () => { fill(m.text); if (m.files) setError('仅带回文字，如需附件请重新添加。'); }, { disabled: pending || hasContent }),
                 !mine && !task && previous?.role === 'user' && !previous.files && !previous.local && i === bot.messages.length - 1 && iconButton('retry', '重新生成', () => {
@@ -2320,7 +2441,8 @@ window.__ModuleLoader__.load({
                 }, { disabled: pending || bot.busy })));
           }),
           bot.busy && h('article', { className: 'mb-bot' }, h('header', { className: 'mb-row' }, h(BotFace, { avatar: bot.avatar, fallback, size: 26 }),
-            h('strong', null, bot.name), h('small', null, progress?.phase || '正在处理请求…')),
+            h('strong', null, bot.name)),
+            h(Activity, { activity: progress?.activity }),
             preview && h(Answer, { text: preview, streaming: true, renderFactorySlot })),
           bot.error && h('p', { role: 'alert' }, bot.error),
           task && h(React.Fragment, null, task.source && h('article', { className: 'mb-you' }, h('div', { className: 'mb-plain' }, task.source)),
@@ -2566,7 +2688,12 @@ window.__ModuleLoader__.load({
       .mb-app .mb-history { flex:none; justify-content:flex-end; }
       .mb-progress { display:flex; align-items:center; gap:9px; flex:1 1 255px; min-width:0; padding:5px 11px;
         background:var(--mb-tint); border-radius:10px; font-size:12px; color:var(--mb-muted); }
-      .mb-progress strong { color:var(--mb-ink); font-weight:600; flex:none; }
+      .mb-progress strong { color:var(--mb-ink); font-weight:600; min-width:0; }
+      .mb-activity { font-size:12px; color:var(--mb-muted); border-left:2px solid currentColor; padding-left:10px; margin:6px 0; overflow-wrap:anywhere; }
+      .mb-activity strong { color:var(--mb-ink); }
+      .mb-activity summary { cursor:pointer; }
+      .mb-activity ol { list-style:none; padding:0; margin:4px 0; max-height:200px; overflow:auto; }
+      .mb-activity time { display:inline-block; min-width:5em; margin-right:5px; font-variant-numeric:tabular-nums; }
       .mb-progress .mb-elapsed { margin-left:auto; flex:none; font-variant-numeric:tabular-nums; }
       .mb-pulse { width:7px; height:7px; flex:none; border-radius:50%; background:#13a581; box-shadow:0 0 0 3px var(--mb-tint); }
       @media (prefers-reduced-motion:no-preference) { .mb-pulse { animation:mb-pulse 1.3s ease-in-out infinite; } }
@@ -2652,17 +2779,20 @@ window.__ModuleLoader__.load({
       @media (forced-colors:active) { .mb-app button[aria-pressed=true] { outline:2px solid Highlight; } }
     `;
 
+    const handoffSwitches = [
+      ['children', '子代理移植', '交接时，将未完成或未达标的分工按原编号移给新主，工作不中断。关闭后，分工留在旧主。'],
+    ];
     const groups = [
-      ['会话交接', [
-        ['singleTurn', '1 轮算合格', '主会话和每个子代理分别按同一标准判断。各自的 DSH 累计步数和轮数都要达标，不能相加。'],
-        ['children', '子代理移植', '主会话交接时，新主会话接管未完成或未达标的子代理。原编号和上下文保留，运行中的任务不中断，后续汇报发给新主会话。关闭后，等子代理收尾再交接。'],
+      ['DSH 上下文压缩', [
+        ['nativeCompactionBlocked', '禁止压缩', '默认开启。仅当会话或摘要使用 6.3 Astra 或 Gemini 4 Neon High 时禁止 DSH 压缩。关闭后，压缩阈值仍只对这两款模型生效。'],
       ]],
+      ['会话与子代理', []],
       ['管家', [
         ['butler', 'Bot 管家', '关闭会停止管家和助手的问答、定时提醒与记忆整理。保留已有数据，错过的提醒不会补发。'],
       ]],
       ['本地会话历史', [
         ['manualDelete', '侧栏手动删除', '点垃圾桶或「删除会话」，确认后永久删除。运行中的会话不能删。'],
-        ['autoCleanup', '自动删除旧会话', '保留当前和前一个会话。只永久删除同链中已核验、达到当前步数红线和轮数要求的更早主会话。「1 轮算合格」开启时至少 1 轮，关闭时至少 2 轮。未达标或统计不明会保留。与手动删除独立。'],
+        ['autoCleanup', '自动删除旧会话', '保留当前和前一个会话。只永久删除同链中已核验、步数和用户轮数均达标的更早主会话。未达标或统计不明会保留。与手动删除独立。'],
       ]],
       ['Lite 轻量功能', [
         ['hideProductContext', '精简产品提示', '从后续模型请求中省略可选的 DSH 产品介绍与界面说明。'],
@@ -2674,10 +2804,14 @@ window.__ModuleLoader__.load({
     ];
     const promptTypes = {
       prompt: ['通用', '普通会话、子代理和交接后的会话共用。保存后，从下一次模型请求起生效。'],
-      swarmLead: ['蜂群主代理', '仅在蜂群模式下提示主代理如何分工与汇总。保存后，下次发送蜂群主代理提示时生效。'],
+      swarmLead: ['蜂群主代理', '提供协同建议。主会话可直接查阅、修改、测试项目和更新目标。保存后，下次发送蜂群主代理提示时生效。'],
       swarmWorker: ['蜂群子代理', '仅在蜂群模式下发给新接到任务的本地子代理。保存后，下次委派时生效。'],
     };
-    const moduleKeys = groups.flatMap(([, rows]) => rows.map(([key]) => key));
+    const moduleKeys = [...handoffSwitches, ...groups.flatMap(([, rows]) => rows)].map(([key]) => key);
+    const numericLabels = { minimumSteps: '步数合格线', minimumTurns: '用户轮数至少', tokenLimit: '上下文触发交接线',
+      handoffStepLimit: '步数交接线', nativeCompactionThreshold: '压缩阈值' };
+    const numericKeys = Object.keys(numericLabels);
+    const sameAutomation = (a, b) => ['mode', 'provider', 'model', 'tokenLimit', 'stepLimit'].every(key => a?.[key] === b?.[key]);
     function moduleStore(ctx) {
       const listeners = new Set();
       const managed = typeof ctx.effect === 'function' && typeof document !== 'undefined' && !!document.addEventListener;
@@ -2703,7 +2837,7 @@ window.__ModuleLoader__.load({
           if (dead || pending !== controller) return;
           controller.signal.throwIfAborted();
           const validValues = moduleKeys.every(key => typeof data?.values?.[key] === 'boolean' ||
-            (key === 'singleTurn' && data?.values?.[key] === undefined));
+            (key === 'nativeCompactionBlocked' && data?.values?.[key] === undefined));
           if (!Number.isSafeInteger(data?.revision) || !validValues) {
             if (response.status === 404 && value.revision == null) {
               publish({ values: { butler: true, manualDelete: true, autoCleanup: true } });
@@ -2717,14 +2851,19 @@ window.__ModuleLoader__.load({
             }
           }
           const savingPrompt = writing && Object.keys(promptTypes).find(key => typeof payload.patch[key] === 'string');
-          const savingSteps = writing && Object.hasOwn(payload.patch, 'minimumSteps');
-          const ok = response.ok && !data.fault && (!savingPrompt || prompts[savingPrompt] === payload.patch[savingPrompt]) &&
-            (!savingSteps || data.minimumSteps === payload.patch.minimumSteps);
+          const numeric = writing && numericKeys.find(key => Object.hasOwn(payload.patch, key));
+          const ok = response.ok && !data.fault && !data.error && (!savingPrompt || prompts[savingPrompt] === payload.patch[savingPrompt]) &&
+            (!numeric || data[numeric] === payload.patch[numeric]) && (!writing || !payload.patch.automation || sameAutomation(data.automation, payload.patch.automation));
           publish({ revision: data.revision, values: data.values, status: data.status, unavailable: data.unavailable,
-            minimumSteps: data.minimumSteps, minimumStepsDefault: data.minimumStepsDefault,
+            automation: data.automation, automationDefaults: data.automationDefaults, resumeStatus: data.resumeStatus,
+            resumeAvailable: data.resumeAvailable, minimumSteps: data.minimumSteps, minimumStepsDefault: data.minimumStepsDefault,
+            minimumTurns: data.minimumTurns, minimumTurnsDefault: data.minimumTurnsDefault,
+            nativeCompactionThreshold: data.nativeCompactionThreshold, nativeCompactionThresholdDefault: data.nativeCompactionThresholdDefault,
+            tokenLimit: data.tokenLimit, handoffStepLimit: data.handoffStepLimit, limitDefaults: data.limitDefaults,
             prompts, promptDefaults: defaults, customPrompts: data.customPrompts ?? Object.keys(prompts).filter(key => prompts[key] !== defaults[key]),
             error: data.error || data.fault || (ok ? '' : '操作未确认，请刷新核对。'), stale: !!data.fault,
-            note: ok && writing && !savingPrompt ? (savingSteps ? '步数红线已保存' : '开关已保存') : '', promptSaved: ok && savingPrompt });
+            note: ok && writing && !savingPrompt ? (numeric ? numericLabels[numeric] + '已保存'
+              : payload.patch.automation ? '自动模式已保存' : '开关已保存') : '', promptSaved: ok && savingPrompt });
           if (ok && writing) channel?.postMessage('refresh');
         } catch (error) {
           if (!dead && pending === controller) publish({ stale: true, error: controller.signal.aborted ? '请求超时，请刷新核对，勿重复操作。' : error.message || '模块状态读取失败，请刷新。' });
@@ -2752,10 +2891,12 @@ window.__ModuleLoader__.load({
         refresh, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }, getSnapshot: () => value,
         enabled: key => !dead && value.values[key] === true,
         update(key, next) {
-          const current = key === 'minimumSteps' ? value.minimumSteps
+          const current = key === 'automation' || numericKeys.includes(key) ? value[key]
             : Object.hasOwn(promptTypes, key) ? value.prompts?.[key] : value.values[key];
           const reset = value.customPrompts?.includes(key) && next === value.promptDefaults?.[key];
-          if (!value.stale && value.revision != null && typeof next === typeof current && (next !== current || reset)) {
+          const supported = typeof next === typeof current &&
+            (!numericKeys.includes(key) || Number.isSafeInteger(next) && next >= 1);
+          if (!value.stale && value.revision != null && supported && (next !== current || reset)) {
             return send({ action: 'update', revision: value.revision, patch: { [key]: next } });
           }
         },
@@ -2800,25 +2941,98 @@ window.__ModuleLoader__.load({
         background:var(--dsw-alias-bg-base,Canvas); border:1px solid var(--edge); }
       .mon-step-setting small { flex-basis:100%; margin:0; }
       .mon-qualification { padding-bottom:12px; }
-      .mon-qualification label { padding-bottom:8px; }
       .mon-qualification summary { font-size:12px; cursor:pointer; color:var(--dsw-alias-brand-primary,#097554); }
-      .mon-turn-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr)); gap:8px; }
-      .mon-turn-options > div { padding:8px 12px; border:1px solid var(--edge); border-radius:9px; }
-      .mon-turn-options span { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); }
-      .mon-turn-options strong { display:block; font-size:13px; margin-top:2px; font-weight:600; }
-      .mon-turn-options [data-current] { --accent:var(--dsw-alias-brand-primary,#097554); border-color:var(--accent);
-        background:color-mix(in srgb,var(--accent) 7%,transparent); }
-      .mon-turn-options b { color:var(--accent); font-weight:600; }
-      .mon-modules #mon-turn-rules p { margin:7px 0; }
+      .mon-qualification p { margin:7px 0; }
       .mon-modules .mon-toggle { appearance:none; flex:none; width:38px; height:22px; border-radius:15px; margin:0;
         background:#828b90; border:1px solid transparent; display:grid; align-items:center; padding:2px; cursor:pointer; }
       .mon-modules .mon-toggle::before { content:''; width:16px; height:16px; border-radius:100%; background:white; }
       .mon-modules .mon-toggle:checked { background:var(--dsw-alias-brand-primary,#097554); }
       .mon-modules .mon-toggle:checked::before { justify-self:end; }
+      .mon-automation { margin:18px 0; padding:14px; border:1px solid var(--edge); border-radius:12px; }
+      .mon-automation h3 { margin:0 0 10px; }
+      .mon-modes { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:10px; }
+      .mon-modes button { flex:1 1 auto; white-space:nowrap; }
+      .mon-modes button[aria-pressed=true] { color:var(--dsw-alias-brand-primary,#097554); border-color:currentColor; font-weight:600; background:color-mix(in srgb,currentColor 8%,transparent); }
+      .mon-automation .mon-model,.mon-resume-limits label { display:block; min-width:0; border:none; padding:8px 0 4px; font-size:13px; }
+      .mon-automation select,.mon-resume-limits input { display:block; box-sizing:border-box; width:100%; margin-top:6px; padding:7px 8px; border:1px solid var(--edge); border-radius:8px; color:inherit; background:var(--dsw-alias-bg-base,Canvas); font:inherit; text-overflow:ellipsis; }
+      .mon-resume-limits { display:grid; grid-template-columns:1fr auto 1fr; gap:10px; align-items:end; }
+      .mon-resume-limits span { padding-bottom:12px; font-size:12px; color:var(--muted); }
+      .mon-mode-actions { display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; align-items:center; margin-top:12px; }
+      .mon-mode-actions small { margin-right:auto; }
       .mon-modules :disabled { cursor:not-allowed; opacity:.56; }
       .mon-modules :focus-visible { outline:2px solid var(--dsw-alias-brand-primary,currentColor); outline-offset:3px; }
       @media (forced-colors:active) { .mon-modules .mon-toggle { appearance:auto; } .mon-modules .mon-toggle::before { content:none; } }
     `;
+    function AutomationSettings({ state, modules, waiting, children }) {
+      const saved = state.automation;
+      const [draft, setDraft] = React.useState(null);
+      const [choices, setChoices] = React.useState(null);
+      const [reload, setReload] = React.useState(0);
+      const [error, setError] = React.useState('');
+      const value = draft ?? saved, resume = value.mode === 'resume';
+      const key = row => JSON.stringify([row.provider, row.model]);
+      const dirty = !sameAutomation(value, saved);
+      React.useEffect(() => { if (draft && !dirty) setDraft(null); }, [draft, dirty]);
+      React.useEffect(() => {
+        if (!resume) return;
+        const controller = new AbortController();
+        setChoices(null); setError('');
+        fetch('api/mon-modules', { method: 'POST', credentials: 'same-origin', mode: 'same-origin', signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'resumeModels' }) })
+          .then(async response => {
+            const result = await response.json();
+            if (!response.ok || !Array.isArray(result.choices)) throw new Error(result.error || '模型目录读取失败');
+            if (!controller.signal.aborted) setChoices(result.choices);
+          }).catch(e => { if (!controller.signal.aborted) setError(e.message); });
+        return () => controller.abort();
+      }, [resume, reload]);
+      React.useEffect(() => {
+        if (state.resumeStatus?.phase !== 'running') return;
+        const timer = setInterval(modules.refresh, 2500);
+        return () => clearInterval(timer);
+      }, [modules, state.resumeStatus?.phase]);
+      function edit(patch) { setDraft({ ...value, ...patch }); }
+      const selected = choices?.some(item => key(item) === key(value));
+      const positive = n => Number.isSafeInteger(n) && n >= 1;
+      const valid = positive(value.tokenLimit) && positive(value.stepLimit);
+      const number = (name, label) => h('label', null, label,
+        h('input', { type: 'number', min: 1, step: 1, 'aria-label': label, value: value[name], disabled: waiting,
+          'aria-invalid': !positive(value[name]), onChange: e => edit({ [name]: e.currentTarget.value === '' ? '' : Number(e.currentTarget.value) }) }));
+      const last = state.resumeStatus;
+      const outcome = { running: '正在生成摘要', done: '已续接', error: '未完成', cancelled: '已取消', empty: '没有可压缩的记录' };
+      const modes = { resume: '自动续接', handoff: '自动交接', off: '全部关闭' };
+      return h('section', { className: 'mon-automation', 'aria-label': '自动模式' },
+        h('h3', null, '自动模式'),
+        h('div', { className: 'mon-modes', role: 'group', 'aria-label': '选择自动模式' },
+          ...Object.entries(modes).map(([mode, label]) => h('button', { key: mode, type: 'button', 'aria-pressed': value.mode === mode,
+            disabled: waiting, onClick: () => setDraft({ ...saved, mode }) }, label))),
+        h('p', null, resume ? '默认使用自动续接。6.3 Astra 主会话和各级子代理分别按自己的上下文和步数自动续接，共用下方的压缩模型和阈值。保留原编号、本地历史和父子关系，只更换上游会话键。底栏开关只控制当前主会话。'
+          : value.mode === 'off' ? '不自动续接，也不自动交接。仍可使用「立即交接」。'
+          : '自动交接为旧功能，保留使用，不再维护。6.3 Astra 和 gemini-4-neon-high 主会话的上下文或步数任一达到交接线，就交给新窗口。可在输入框旁单独关闭本会话的自动交接。'),
+        value.mode === 'handoff' && children,
+        resume && h(React.Fragment, null,
+          h('label', { className: 'mon-model' }, '压缩模型',
+            h('select', { 'aria-label': '压缩模型', disabled: waiting || !choices?.length, value: selected ? key(value) : '',
+              onChange: e => { const [provider, model] = JSON.parse(e.currentTarget.value); edit({ provider, model }); } },
+              !selected && h('option', { value: '', disabled: true }, !choices ? '读取模型目录…' : value.model ? `不可用：${value.provider} / ${value.model}` : '请选择压缩模型'),
+              ...(choices ?? []).map(item => h('option', { key: key(item), value: key(item) }, `${item.name} · ${item.provider} / ${item.model}`)))),
+          h('small', null, '可见对话和工具记录将发给所选模型生成摘要，续接后仍由 6.3 Astra 工作。'),
+          h('div', { className: 'mon-resume-limits' }, number('tokenLimit', '续接上下文（tokens）'), h('span', null, '或'), number('stepLimit', '续接步数')),
+          h('small', null, '任一项达到即在下一步发送前续接。续接步数看上次成功续接后的新增步数，也核对待发送的助手消息条数。累计轮数、步数不清零。'),
+          h('div', { className: 'mon-mode-actions' },
+            h('button', { type: 'button', disabled: waiting, onClick: () => edit(state.automationDefaults) }, '恢复默认阈值'),
+            h('button', { type: 'button', disabled: waiting, onClick: () => setReload(n => n + 1) }, '刷新模型')),
+          (!state.resumeAvailable || error || !valid || choices?.length === 0) && h('p', { role: 'alert' },
+            !state.resumeAvailable ? '当前宿主没有可用的续接服务。' : error || (!valid ? '两个阈值均须为正整数。' : '没有可用的非 Astra 文本模型。')),
+          last && h('p', { role: last.phase === 'error' ? 'alert' : 'status' }, `最近一次 · ${new Date(last.time).toLocaleString()} · ${last.tokens.toLocaleString()} tokens / 本段 ${last.steps} 步${last.totalSteps == null ? '' : ` / 累计 ${last.turns} 轮 ${last.totalSteps} 步`} · ${outcome[last.phase]}`, last.error && `：${last.error}`)),
+        value.mode !== 'off' && h(GlowSettings, { target: value.mode, minimum: state.minimumSteps }),
+        h('div', { className: 'mon-mode-actions' },
+          h('small', { role: 'status' }, `当前：${modes[saved.mode]}`, dirty && ' · 尚未保存'),
+          dirty && h('button', { type: 'button', disabled: waiting, onClick: () => setDraft(null) }, '撤销更改'),
+          h('button', { type: 'button', className: 'mon-prompt-save', disabled: waiting || !dirty || (resume && (!valid || !selected || !state.resumeAvailable)),
+            onClick: () => { void modules.update('automation', value); } }, '保存自动模式')));
+    }
+
     function ModuleSettings({ modules }) {
       const state = React.useSyncExternalStore(modules.subscribe, modules.getSnapshot);
       const [confirm, setConfirm] = React.useState(null);
@@ -2847,18 +3061,65 @@ window.__ModuleLoader__.load({
         const original = state.minimumStepsDefault ?? defaultSteps;
         const save = () => { if (!waiting && valid && n !== minimum) void modules.update('minimumSteps', n); };
         return h('div', { className: 'mon-step-setting' },
-          h('label', { htmlFor: 'mon-minimum-steps' }, '步数红线'),
+          h('label', { htmlFor: 'mon-minimum-steps' }, '步数合格线'),
           h('input', { id: 'mon-minimum-steps', type: 'number', min: 1, step: 1, value,
-            'aria-label': '步数红线', 'aria-invalid': !valid, 'aria-describedby': 'mon-step-hint',
+            'aria-label': '步数合格线', 'aria-invalid': !valid, 'aria-describedby': 'mon-step-hint',
             disabled: !!waiting, onChange: e => setStepDraft(e.currentTarget.value),
             onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); save(); } } }),
           h('button', { type: 'button', className: 'mon-prompt-save', disabled: !!waiting || !valid || n === minimum,
-            onClick: save }, '保存红线'),
+            onClick: save }, '保存步数合格线'),
           h('button', { type: 'button', disabled: !!waiting || (stepDraft === null && minimum === original),
-            onClick: () => { setStepDraft(null); if (minimum !== original) void modules.update('minimumSteps', original); } }, '恢复默认红线'),
+            onClick: () => { setStepDraft(null); if (minimum !== original) void modules.update('minimumSteps', original); } }, '恢复默认步数合格线'),
           h('small', { id: 'mon-step-hint', role: valid ? undefined : 'alert' }, valid
-            ? `当前 ${minimum} 步，默认 ${original} 步。用于主会话和子代理达标、移植、自动清理与红绿框，不改变自动交接上限。`
+            ? `当前 ${minimum} 步，默认 ${original} 步。用于主会话和子代理达标、移植、自动清理与红绿框，不触发自动交接。`
             : '请输入大于 0 的整数步数。'));
+      }
+      const minimumTurns = state.minimumTurns ?? 1;
+      const [limitDrafts, setLimitDrafts] = React.useState({});
+      React.useEffect(() => {
+        // 本窗口已保存或其他窗口改了同一项：不能让旧草稿在值恢复时再次出现。
+        const expired = Object.keys(limitDrafts).filter(key => limitDrafts[key].base !== state[key]);
+        if (!expired.length) return;
+        const next = { ...limitDrafts };
+        for (const key of expired) delete next[key];
+        setLimitDrafts(next);
+      }, [limitDrafts, state]);
+      function limitEditor(key, label, unit) {
+        const floor = key === 'minimumTurns', compression = key === 'nativeCompactionThreshold';
+        const current = state[key], original = floor || compression ? state[key + 'Default'] : state.limitDefaults?.[key];
+        if (![current, original].every(n => Number.isSafeInteger(n) && n >= 1)) return null;
+        const draft = limitDrafts[key], id = 'mon-' + key;
+        const value = draft?.base === current ? draft.value : String(current ?? ''), n = Number(value);
+        const valid = Number.isSafeInteger(n) && n > 0;
+        const edit = value => setLimitDrafts(prev => ({ ...prev, [key]: { base: current, value } }));
+        const save = async () => {
+          if (waiting || !valid || n === current) return;
+          await modules.update(key, n);
+          if (modules.getSnapshot()[key] === n) setLimitDrafts(prev => {
+            if (prev[key] !== draft) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        };
+        const display = n => `${n} ${unit}`;
+        const hint = floor ? `主会话和每个子代理分别达到至少 ${minimum} 步且至少 ${minimumTurns} 轮才合格。每个会话独立统计，步数、轮数不能跨会话相加，不计继承历史。`
+          : compression ? '仅当会话或摘要使用 6.3 Astra 或 Gemini 4 Neon High 时，当前会话达到此值才允许 DSH 压缩；读数不可用时仍阻止。其他模型沿用 DSH 原生规则。此值不主动触发压缩，也不改变自动模式的阈值。'
+          : key === 'handoffStepLimit' ? '主会话达到此步数即可自动交接，与续接步数及步数合格线相互独立。'
+          : `开启自动交接的主会话在当前上下文达到此值时交接，不改变合格标准。`;
+        return h('div', { className: 'mon-step-setting' },
+          h('label', { htmlFor: id }, label),
+          h('input', { id, type: 'number', min: 1, step: 1, value, 'aria-label': label,
+            'aria-invalid': !valid, 'aria-describedby': id + '-hint', disabled: !!waiting,
+            onChange: e => edit(e.currentTarget.value),
+            onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); save(); } } }),
+          h('button', { type: 'button', className: 'mon-prompt-save', disabled: !!waiting || !valid || n === current,
+            onClick: save }, '保存' + label),
+          h('button', { type: 'button', disabled: !!waiting || (n === original && current === original),
+            onClick: () => { edit(String(current ?? '')); if (current !== original) void modules.update(key, original); } }, '恢复默认' + label),
+          h('small', { id: id + '-hint', role: valid ? undefined : 'alert' }, valid
+            ? `当前${display(current)}，默认${display(original)}。${hint}`
+            : floor ? '用户轮数至少 1 轮，请填写正整数。' : '请输入大于 0 的安全整数。'));
       }
       function promptEditor() {
         if (state.revision == null) return null;
@@ -2874,6 +3135,7 @@ window.__ModuleLoader__.load({
         return h('section', { className: 'mon-prompt' },
           h('h3', null, '自定义提示词'),
           h('p', null, '三类提示词（含默认和自定义）只对 6.3 Astra 和 gemini-4-neon-high 生效。主会话和子代理分别按各自模型判断。'),
+          h('p', null, '蜂群主代理和子代理提示词仅在「自动交接」模式下开启蜂群后生效。「自动续接」和「全部关闭」保留已保存的内容，但不发送这两段。通用提示词不受自动模式影响。'),
           keys.length > 1 && h('div', { className:'mon-prompt-types', role:'group', 'aria-label':'提示词类型' },
             ...keys.map(key => h('button', { key, type:'button', 'aria-pressed':key === promptKey,
               'data-dirty':drafts[key] ? '' : undefined, onClick:() => selectPrompt(key) }, promptTypes[key][0]))),
@@ -2887,7 +3149,8 @@ window.__ModuleLoader__.load({
             h('div', { className: 'mon-prompt-actions' },
               h('small', { role: 'status' }, saving ? '正在保存…' : dirty ? '尚未保存'
                 : state.promptSaved === promptKey && !state.error ? (text ? '提示词已保存' : '已保存，不追加提示词')
-                : !text ? '当前不追加提示词' : custom ? '当前使用自定义提示词' : '当前使用默认提示词'),
+                : !text ? '当前不追加提示词' : promptKey !== 'prompt' && state.automation?.mode !== 'handoff'
+                  ? '当前模式不发送蜂群提示词' : custom ? '当前使用自定义提示词' : '当前使用默认提示词'),
               changedElsewhere && h('button', { type:'button', disabled:!!waiting, onClick:() => edit(saved) }, '载入最新内容'),
               h('button', { type:'button', disabled:!supported || waiting || draft?.reset || (!custom && text === original),
                 onClick:() => edit(original, true) }, '恢复默认'),
@@ -2899,7 +3162,7 @@ window.__ModuleLoader__.load({
         return message && h('p', { className: 'mon-state' }, key === 'autoCleanup' ? '清理状态：' : '', message);
       }
       function row([key, title, hint]) {
-        if (key === 'singleTurn' && typeof state.values[key] !== 'boolean') return null;
+        if (typeof state.values[key] !== 'boolean') return null;
         const checked = state.values[key] === true;
         const locked = waiting || (!checked && state.unavailable?.includes(key));
         const approve = key === 'autoCleanup' && !checked && confirm === state.revision && !locked;
@@ -2908,21 +3171,11 @@ window.__ModuleLoader__.load({
           if (key === 'autoCleanup' && next) return setConfirm(state.revision);
           setConfirm(null); void modules.update(key, next);
         }
-        return h('div', { key, className: key === 'singleTurn' ? 'mon-qualification' : undefined },
+        return h('div', { key },
           h('label', null, h('span', null, title, h('small', null, hint)),
             h('input', { className: 'mon-toggle', type: 'checkbox', role: 'switch', 'aria-label': title,
-              'aria-describedby': key === 'singleTurn' ? 'mon-turn-rules' : undefined,
               checked, disabled: !!locked, onChange: change })),
-          key === 'singleTurn' && h('div', { id: 'mon-turn-rules' },
-            h('div', { className: 'mon-turn-options' },
-              ...[true, false].map(on => h('div', { key: String(on), 'data-current': checked === on ? '' : undefined },
-                h('span', null, on ? '开启（默认）' : '关闭', checked === on && h('b', null, '当前')),
-                h('strong', null, `至少 ${minimum} 步且至少 ${on ? 1 : 2} 轮`)))),
-            h('p', null, `例如：${minimum} 步、1 轮，只有开启时合格。${minimum - 1} 步、2 轮，开或关都不合格，因为步数不足。`),
-            h('details', null, h('summary', null, '为什么主会话合格了，侧栏还有红框或红绿交替？'),
-              h('p', null, '侧栏只给 6.3 Astra 和 gemini-4-neon-high 的主会话加框。主会话或任一直系子代理结束后未达标，主会话行就会红绿交替。首次请求失败且从未收到模型响应的会话不计入核验。'),
-              h('p', null, `全部达标后恢复常规灯效：0–${minimum} 步显示红框，第 ${minimum + 1} 步起绿框常亮。`),
-              h('p', null, '修改后会重新检查已有会话，蜂群核验、子代理移植和自动删除旧会话使用新标准。自定义和留空的提示词保留，自动交接条件不变。'))),
+          key === 'nativeCompactionBlocked' && !checked && limitEditor('nativeCompactionThreshold', '压缩阈值', 'tokens'),
           approve && h('div', { className: 'mon-state' },
             h('p', { role: 'alert' }, '开启后，符合条件的旧历史将被永久删除。请先备份或置顶重要会话。'),
             h('button', { type: 'button', onClick: () => setConfirm(null) }, '取消'), ' ',
@@ -2939,10 +3192,21 @@ window.__ModuleLoader__.load({
         info('startup'),
         promptEditor(),
         h('strong', null, '功能开关'),
-        h('p', null, '开关自动保存，对当前 DSH 服务的所有窗口生效。绿框只影响本机显示。'),
-        ...groups.map(([label, rows], i) => h('div', { key: label }, h('h3', null, label),
-          i === 0 && stepEditor(), ...rows.map(row),
-          i === 0 && h(GlowSettings, { minimum }), i === 3 && info('lite'))));
+        h('p', null, '开关自动保存；自动模式与数值需点击保存。设置对当前 DSH 服务的所有窗口生效，绿框只影响本机显示。'),
+        ...groups.map(([label, rows]) => {
+          const shared = label === '会话与子代理';
+          return h('div', { key: label },
+            shared && state.automation && h(AutomationSettings, { state, modules, waiting },
+              h(React.Fragment, null, limitEditor('tokenLimit', '上下文触发交接线', 'tokens'),
+                limitEditor('handoffStepLimit', '步数交接线', '步'), ...handoffSwitches.map(row))),
+            h('h3', null, label),
+            shared && stepEditor(), shared && limitEditor('minimumTurns', '用户轮数至少', '轮'),
+            shared && h('details', { className: 'mon-qualification' }, h('summary', null, '为什么主会话合格了，侧栏还有红框或红绿交替？'),
+              h('p', null, '侧栏只给 6.3 Astra 和 gemini-4-neon-high 的主会话加框。主会话或任一直系子代理结束后未达标，主会话行就会红绿交替。首次请求失败且从未收到模型响应的会话不计入核验。'),
+              h('p', null, `全部达标后恢复常规灯效：0–${minimum} 步显示红框，第 ${minimum + 1} 步起绿框常亮。`),
+              h('p', null, '修改后会重新检查已有会话，蜂群核验和自动删除旧会话使用新标准。自定义和留空的提示词保留，自动交接条件不变。')),
+            ...rows.map(row), shared && h(GlowSettings, { minimum, target: 'sidebar' }), label === 'Lite 轻量功能' && info('lite'));
+        }));
     }
 
     // 由宿主按设置页 id 取图标。旧版没有声明图标插槽时沿用原生样式。
@@ -3366,11 +3630,12 @@ window.__ModuleLoader__.load({
       let unsubscribe, scheduled = false, closed = false;
       const checks = new Map();
       let checkTimer, checking;
-      let singleTurn = modules.enabled('singleTurn'), minimum = modules.getSnapshot().minimumSteps;
+      const readTurns = () => modules.getSnapshot().minimumTurns ?? 1;
+      let turns = readTurns(), minimum = modules.getSnapshot().minimumSteps;
       const stopRule = modules.subscribe(() => {
-        const next = modules.enabled('singleTurn'), steps = modules.getSnapshot().minimumSteps;
-        if (singleTurn === next && minimum === steps) return;
-        singleTurn = next;
+        const next = readTurns(), steps = modules.getSnapshot().minimumSteps;
+        if (turns === next && minimum === steps) return;
+        turns = next;
         minimum = steps;
         checking?.abort();
         checking = undefined;
@@ -3395,14 +3660,17 @@ window.__ModuleLoader__.load({
         for (const id of ids) checks.delete(id);
         const controller = checking = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 12000);
-        let confirmed;
+        let confirmed, ownSteps;
         try {
           const response = await fetch('api/auto-handoff', {
             method: 'POST', mode: 'same-origin', credentials: 'same-origin', signal: controller.signal,
             headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'sidebarShortfalls', ids }),
           });
           const data = response.status === 200 && await response.json();
-          if (Array.isArray(data?.shortfallIds)) confirmed = new Set(data.shortfallIds);
+          if (Array.isArray(data?.shortfallIds)) {
+            confirmed = new Set(data.shortfallIds);
+            ownSteps = data.ownSteps;
+          }
         } catch { /* 旧后台、失败或证据未知不报警。 */ }
         finally { clearTimeout(timeout); }
         if (checking !== controller || closed) return;
@@ -3410,7 +3678,12 @@ window.__ModuleLoader__.load({
         for (const [id, version] of batch) {
           const record = rows.get(id);
           // 同一 ID 在途变更时已排入下一批；行卸载、复用后也不接收旧结果。
-          if (record?.version === version) alertRow(record, !controller.signal.aborted && confirmed?.has(id) === true);
+          if (record?.version !== version) continue;
+          if (confirmed && !controller.signal.aborted) {
+            const steps = ownSteps && Object.hasOwn(ownSteps, id) ? ownSteps[id] : undefined;
+            if (record.ownSteps !== steps) { record.ownSteps = steps; schedule(); }
+          }
+          alertRow(record, !controller.signal.aborted && confirmed?.has(id) === true);
         }
         queueChecks();
       }
@@ -3429,7 +3702,7 @@ window.__ModuleLoader__.load({
         for (const [id, record] of rows) {
           if (!record.views.size) continue;
           // 只核验能显示常规灯效的主会话。切走、模型未知或投影失效时同时撤销旧提醒和在途版本。
-          if (!record.value || !/^[a-zA-Z0-9_-]{1,160}$/.test(id)) forget(id, record);
+          if ((!record.value && record.ownSteps !== null) || !byId?.[id] || !/^[a-zA-Z0-9_-]{1,160}$/.test(id)) forget(id, record);
           else versions.set(id, stamp(byId[id]));
         }
         if (!versions.size) return;
@@ -3500,7 +3773,7 @@ window.__ModuleLoader__.load({
         if (!record.attempted && !reads.has(id) && typeof sessions.refreshProjections === 'function' &&
             p?.state !== 'ready' && p?.state !== 'loading' &&
             (p?.error || !values?.sessionStats || !values.modelSelection)) waiting.add(id);
-        const steps = values?.sessionStats?.steps;
+        const steps = record.ownSteps === undefined ? values?.sessionStats?.steps : record.ownSteps;
         if (record.failed || p?.error || p?.state === 'error' || !Number.isSafeInteger(steps) || steps < 0) return false;
         const selection = values.modelSelection, route = selection?.next ?? selection?.lastUsed;
         if (!matches(route)) return false;
@@ -3697,7 +3970,7 @@ window.__ModuleLoader__.load({
       const resize = typeof ResizeObserver === 'function' && new ResizeObserver(scheduleFit);
       function paint(item) {
         const { row, tone } = item;
-        if (!tone || (tone === 'green' && !sidebarGreen.getSnapshot())) {
+        if (!tone || (tone === 'green' && !glowStores.sidebar.getSnapshot())) {
           if (item.layer) scheduleFit();
           if (litRows.delete(item.layer)) refreshReflections();
           item.layer?.remove();
@@ -3769,7 +4042,7 @@ window.__ModuleLoader__.load({
           }
         }
       });
-      const stop = sidebarGreen.subscribe(() => { for (const item of rows.values()) if (item.tone === 'green') paint(item); });
+      const stop = glowStores.sidebar.subscribe(() => { for (const item of rows.values()) if (item.tone === 'green') paint(item); });
       observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-row-key', 'data-mon-session'] });
       sync();
       return () => {
@@ -3913,9 +4186,64 @@ window.__ModuleLoader__.load({
         notice && h('div', { className: 'dsh-ah-delete-error', role: 'alert' }, notice.title, '：', notice.error));
     }
 
+    function installResumeLines(ctx) {
+      const kind = 'mon-resume-line';
+      const batches = new Map();
+      // 同一批历史行只查一次。不能按当前页的可见节点计数，否则上翻时段号会变化。
+      function order(sessionId) {
+        if (!batches.has(sessionId)) {
+          const query = Promise.resolve().then(async () => {
+            batches.delete(sessionId);
+            const response = await fetch('api/auto-handoff', {
+              method: 'POST', mode: 'same-origin', credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'resumeLines', sessionId }),
+            });
+            if (!response.ok) return;
+            const result = await response.json();
+            if (result.sessionId === sessionId) return new Map(result.ids.map((id, i) => [id, i + 1]));
+          });
+          batches.set(sessionId, query);
+        }
+        return batches.get(sessionId);
+      }
+      function ResumeLine({ sessionId, node: { id } }) {
+        const [row, setRow] = React.useState(null);
+        React.useEffect(() => {
+          let live = true;
+          order(sessionId).then(ids => {
+            const n = ids?.get(id);
+            if (live && n) setRow({ sessionId, id, n });
+          }).catch(() => { /* 离线时不猜测页外段号。 */ });
+          return () => { live = false; };
+        }, [sessionId, id]);
+        if (!row || row.sessionId !== sessionId || row.id !== id) return null;
+        const { n } = row, title = `自动续接：第 ${n} 段 → 第 ${n + 1} 段`;
+        return h('div', { className: 'mon-resume-line', role: 'separator', title, 'aria-label': title, dir: 'ltr' },
+          h('span', null, `${n}→${n + 1}`));
+      }
+      // 非独占节点：保留宿主原有的摘要按钮，分界行不随工具过程折叠。
+      ctx.uiConversation.events.register({
+        kind, target: 'chat',
+        match(event) {
+          if (event.type !== 'user/message' || event.surfaceOp?.op !== 'replace') return null;
+          const { source, content } = event.data;
+          return source?.kind === 'compact-checkpoint' && source.sourceCommandId === undefined && source.compactionId &&
+            content?.some(b => b.type === 'text' && b.text === '【自动续接 · 工作摘要】\n')
+            ? { id: source.compactionId, role: 'start' } : null;
+        },
+        start: (_, match) => ({ seq: match.event.seq }),
+        update: context => context.state,
+        buildViewNode: c => c.start ? { key: c.key, kind, id: c.id, target: 'chat', anchorSeq: c.start.event.seq - .01,
+          location: c.start.location, visibility: 'visible', groupTree: 'turn', data: c.state } : null,
+      });
+      const name = 'conversation.chat.node';
+      ctx.slots.inject(name, () => ctx.slots.register({ name, key: kind }, ResumeLine));
+    }
+
     return {
-      inject: ['slots', 'sessions', 'layout', 'uiWorkspace'],
+      inject: ['slots', 'sessions', 'layout', 'uiWorkspace', 'uiConversation'],
       apply(ctx) {
+        if (ctx.uiConversation?.events) installResumeLines(ctx);
         const modules = moduleStore(ctx);
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section', id: 'mon-modules', order: 545, label: '老Mon 模块', inject: () => ({ modules }),

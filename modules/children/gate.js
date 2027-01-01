@@ -5,6 +5,7 @@ const natural = n => Number.isSafeInteger(n) && n >= 0
 const modes = new Set(['continuable', 'one-shot', 'external'])
 const treeError = '无法核实旧会话的全部子代理和嵌套后代，请检查目录与运行状态，暂勿重派'
 const changed = '旧会话的分工或后台作业已变化，请重新核对后重试'
+const mainChanged = '主会话或其后台作业已变化，请重新核对后重试'
 const jobs = '后台作业缺少同一作业的可靠结算，请先核清，勿重派'
 const history = '无法核实子代理自有历史或停写状态，已暂停交接'
 const keys = ['subagent', 'subagentCatalog', 'inbox', 'subagentTiming', 'goal']
@@ -111,7 +112,7 @@ function audit(events, owner, node, nodes) {
       workflows.set(d.runId, new Set())
     } else if (type === 'tool-workflow/agent-start') {
       const run = workflows.get(d.runId)
-      if (!run || !natural(d.seq) || run.has(d.seq) || nodes.get(d.childId)?.parentId !== owner) deny(treeError)
+      if (!run || !natural(d.seq) || run.has(d.seq) || (nodes && nodes.get(d.childId)?.parentId !== owner)) deny(treeError)
       run.add(d.seq)
     } else if (type === 'tool-workflow/agent-end') {
       if (!workflows.get(d.runId)?.delete(d.seq) || !['completed', 'cancelled', 'failed'].includes(d.outcome)) deny(jobs)
@@ -152,21 +153,21 @@ function activeSubagent(ctx, row) {
   })
 }
 
-async function activity(ctx, owner, root, current, moving = false) {
+async function activity(ctx, owner, root, current, mainOnly = false) {
   let rows
   try { rows = await ctx.waterfall('workspace/session-activity', { sessionId: owner }, () => Promise.resolve([])) }
-  catch { deny('无法查询旧会话或其后代的后台作业，请核实后重试') }
+  catch { deny(mainOnly ? '无法查询主会话后台作业，请核实后重试' : '无法查询旧会话或其后代的后台作业，请核实后重试') }
   current()
   if (!Array.isArray(rows)) deny(jobs)
   for (const row of rows) {
     if (root && ['turn', 'schedule'].includes(row?.kind)) continue
     if (row?.kind === 'job') wait('后台作业仍在运行', owner)
     if (row?.kind === 'subagent') {
-      if (!moving && activeSubagent(ctx, row)) wait(busy, owner)
+      if (!mainOnly && activeSubagent(ctx, row)) wait(busy, owner)
       continue
     }
     if (row?.kind === 'turn') wait(busy, owner)
-    deny('旧会话或后代仍有未核清的活动，请核对后重试')
+    deny(mainOnly ? '主会话仍有未核清的活动，请核对后重试' : '旧会话或后代仍有未核清的活动，请核对后重试')
   }
 }
 
@@ -240,8 +241,31 @@ function assertFresh(ctx, source, root, nodes, residents, membership, current, e
   if (!preparing && problem === report) throw Object.assign(new GateError(report), { code: 'HANDOFF_REPORT' })
 }
 
-/** 只在真正转交时核验，不在原父整理进度之前拦截。成功证明不可跨重试或复用到另一棵树。 */
-export async function checkDescendants(ctx, source, stillCurrent, observeMembership, moving = false) {
+// 主交接只检查主会话自己的后台作业与工作流，不访问子目录、会话、队列或目标。
+export async function checkMainJobs(ctx, source, stillCurrent) {
+  const root = ctx.agents.get(source.id), end = source.seq
+  const current = () => {
+    if (!stillCurrent()) deny('本次交接已停止')
+    if (ctx.sessions.get(source.id) !== source || ctx.agents.get(source.id) !== root || root?.session !== source ||
+        !['idle', 'running'].includes(root.status) || source.seq < end) deny(mainChanged)
+  }
+  current()
+  const own = type => /^(job|tool-workflow)\//.test(type)
+  const events = await liveEvents(source, end)
+  current()
+  audit(events.filter(e => own(e.type)), source.id, { children: [] })
+  await activity(ctx, source.id, true, current, true)
+  return () => {
+    current()
+    for (let i = end; i < source.seq; i++) {
+      const event = source.eventAt(i)
+      if (event?.seq !== i || own(event.type)) deny(mainChanged)
+    }
+  }
+}
+
+// 独立的后代诊断接口，不在主交接路径上执行。
+export async function checkDescendants(ctx, source, stillCurrent, observeMembership) {
   let root
   const current = () => {
     if (stillCurrent() !== true) deny('本次交接已停止')
@@ -253,20 +277,6 @@ export async function checkDescendants(ctx, source, stillCurrent, observeMembers
     current()
     const runtime = service(ctx, 'subagents')
     const end = source.seq
-    if (moving) {
-      const rows = catalog(ctx, source)
-      const nodes = new Map(rows.map(row => [row.id, { ...row, parentId: source.id }]))
-      const own = (await liveEvents(source, end)).filter(e => /^(job|tool-workflow|team)\//.test(e.type))
-      audit(own, source.id, { children: [] }, nodes)
-      await activity(ctx, source.id, true, current, true)
-      return () => {
-        current()
-        for (let i = end; i < source.seq; i++) {
-          const event = source.eventAt(i)
-          if (!event || /^(job|subagent|team|tool-workflow)\//.test(event.type)) deny(changed)
-        }
-      }
-    }
     const rows = await runtime.listDescendants(source.id)
     current()
     const nodes = tree(source.id, rows), parent = nodes.get(source.id)

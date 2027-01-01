@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 
 export const followupRule = '未达标子代理可续派其他工作，续派任务不要求与原主题相同。'
+export const receiptRule = '写单成功且未取消时，整条最终回复只能是回执这一行，只写标记、完整编号和实际相对路径，前后不得有说明、空行、额外标点、Markdown 或其他内容。'
 const MAX_BYTES = 64 * 1024
 const sections = ['任务目标', '已完成改动', '已验证状态', '下一步立刻执行', '关键约束与已排雷事项', '用户偏好']
 const marker = id => `<!-- AUTO_HANDOFF:${id} -->`
@@ -16,9 +17,13 @@ export function sessionDocument(id) {
   return `${shelf}/${id}/HANDOFF.md`
 }
 
+function validPath(parts) {
+  return parts.at(-1) === 'HANDOFF.md' && parts.every(p => p && !/[:\\/\u0000-\u001f]|[ .]$/.test(p))
+}
+
 // 蜂群的写入许可与后台读单共用同一份路径规则。归属校验与真实路径检查仍须分别执行。
 export function documentLocation({ id, info, isolated, folder }, parts) {
-  if (parts.at(-1) !== 'HANDOFF.md' || parts.some(p => !p || p === '.' || p === '..' || /[:\\/\u0000-\u001f]/.test(p) || /[ .]$/.test(p))) {
+  if (!validPath(parts)) {
     throw new Error('交接单路径必须是本地相对路径，文件名须为 HANDOFF.md')
   }
   const separate = parts[0].toLowerCase() === shelf
@@ -35,8 +40,7 @@ export function documentLocation({ id, info, isolated, folder }, parts) {
   return separate
 }
 
-export function instructions({ id, reason, info, isolated }, moving = false) {
-  const why = { steps: '步数达限', context: '上下文达限' }
+export function instructions({ id, reason, info, isolated }) {
   const base = info.root === info.workspaceRoot
   const separate = sessionDocument(id)
   const file = isolated ? separate : base ? '原有项目文件夹名/HANDOFF.md' : 'HANDOFF.md'
@@ -48,32 +52,45 @@ export function instructions({ id, reason, info, isolated }, moving = false) {
       : `${primary}。没有项目、只处理工作区外文件、当前目录与任务无关或找不到对应原有项目时，直接用当前工作目录下的 ${separate}。只可按需建立本单专用的父目录，不用创建或注册工作区${extra}。外部任务的实际位置和原授权范围记在单内。`
   const opening = manual
     ? '用户点击了“立即交接”，要换到新会话继续。即使原任务已完成也要交接，不能只回复完成。记录已有成果和未完事项；没有待办时注明新会话先询问下一步，不猜测、不重做。若用户已取消则停止。'
-    : `${why[reason]}，安全收尾。已完成也要先写交接单，记录成果，下一步注明等待用户提出新需求`
+    : `${reason === 'context' ? '已达到上下文触发交接线' : reason === 'steps' ? '已达到步数交接线' : '自动交接'}，请整理本会话进度。已完成也要先写交接单，记录成果，下一步注明等待用户提出新需求`
   const ready = `[AUTO_HANDOFF_READY] ${id} ${file}`
-  const receipt = manual ? `末行回复 ${ready}`
-    : `根据任务状态只选一条作为末行（路径替换为实际相对路径）：
+  const receipt = manual ? `只回复这一行：\n${ready}`
+    : `根据任务状态只选一条回执，不输出冒号前的说明：
 已完成，只备单不换会话：[AUTO_TASK_COMPLETED] ${id} ${file}
 未完成，换会话继续：${ready}`
   return `${opening}
-${moving ? '未完成按 READY 转交。' : 'READY 只表示交接单已保存，插件会另行等待和核验，不能据此重派。'}
+只根据已有进度写单并回执，不联系、停止、等待或重新安排其他会话。
 ${placement}
 只写一份 HANDOFF.md，首行 ${marker(id)}，次行 # 项目或任务短名（不含版本、分支或序号），简写六节：
 ${sections.map((title, i) => `## ${i + 1}. ${title}`).join('\n')}
 ${folderRule}
-回执中的示例路径必须换成实际写入的相对路径。${isolated == null ? `使用专用位置时，末行路径原样填 ${separate}。` : ''}仅写入成功且未取消时，${receipt}
-输出规范：回执必须独占最终回复的末行，只写标记、完整编号和实际相对路径，不加说明、标点或 Markdown，之后不再输出。${followupRule}`
+回执中的示例路径必须换成实际写入的相对路径。${isolated == null ? `使用专用位置时，回执路径原样填 ${separate}。` : ''}仅写入成功且未取消时，${receipt}
+输出规范：${receiptRule}`
 }
 
-// Only the final line of the final assistant message is eligible, never tool output.
-export function answer(text, id) {
-  const line = String(text ?? '').trim().split(/\r?\n/).at(-1).trim()
-  const completed = `[AUTO_TASK_COMPLETED] ${id}`
-  if (line === completed) return { complete: true } // 旧版没有声明文件，绝不推测路径。
-  if (line.startsWith(completed + ' ')) return { complete: true, file: line.slice(completed.length).trim() }
-  const prefix = `[AUTO_HANDOFF_READY] ${id}`
-  if (line === prefix) return { file: 'HANDOFF.md' }
-  if (line.startsWith(prefix + ' ')) return { file: line.slice(prefix.length).trim() }
-  return null
+// 实时轮尾和事后重读共用同一份公开文本。思考块不参与，工具调用等混合消息不是最终回复。
+export function assistantText(message) {
+  if ((message?.role != null && message.role !== 'assistant') ||
+      (message?.source?.kind != null && message.source.kind !== 'model') || !Array.isArray(message?.content)) return ''
+  let text = ''
+  for (const part of message.content) {
+    if (part?.type === 'reasoning') continue
+    if (part?.type !== 'text' || typeof part.text !== 'string') return ''
+    text += part.text
+  }
+  return text
+}
+
+// 不截末行、不裁空白、不猜路径。真实项目目录名可能含空格，交接单本身仍由 readDocument 核验。
+export function answer(text, id, reason) {
+  if (typeof text !== 'string' || !id || /[\u0000-\u001f\u0085\u2028\u2029]/.test(text)) return null
+  const complete = reason !== 'manual' && text.startsWith(`[AUTO_TASK_COMPLETED] ${id} `)
+  const prefix = complete ? `[AUTO_TASK_COMPLETED] ${id} ` : `[AUTO_HANDOFF_READY] ${id} `
+  if (!text.startsWith(prefix)) return null
+  const file = text.slice(prefix.length)
+  if (file !== file.trimStart() || !validPath(file.split(/[\\/]/)) || file.includes(followupRule) ||
+      /\[AUTO_(?:HANDOFF_READY|TASK_COMPLETED)\]/.test(file)) return null
+  return complete ? { complete: true, file } : { file }
 }
 
 function within(root, file) {

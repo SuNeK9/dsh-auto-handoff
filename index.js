@@ -1,12 +1,14 @@
+import { ownStats } from './modules/swarm/stats.js'
 import { installBot } from './bot/http.js'
 import { createBotActions } from './bot/actions.js'
 import { installCompression } from './modules/lite/compact.js'
-import { installAstraImages } from './modules/astra/images.js'
+import { createProgress, createResumeState, installResume, isAstra, resumeLines } from './modules/resume/resume.js'
+import { installAstraImages, matchesModel } from './modules/astra/images.js'
 import { createPromptScope, createSidebarCheck, installSwarm, promptModel } from './modules/swarm/index.js'
 import { openSettings } from './modules/settings/index.js'
-import { Relay, changedSinceCompletion, metrics, trigger } from './relay.js'
+import { Relay, changedSinceCompletion, limits, metrics, trigger } from './relay.js'
 import { installOwnership } from './modules/children/transfer.js'
-import { createSessions } from './sessions.js'
+import { createSessions, installReceiptStream } from './sessions.js'
 import { sourceRevision, retireSource, deletionEndpoint, createDeleteReservations } from './maintenance.js'
 
 export const name = 'local-auto-handoff'
@@ -25,7 +27,7 @@ export function snapshot(projections, session) {
   const read = projections.getProjections ?? projections.snapshot
   const { values, meta } = read.call(projections, session, keys)
   return metrics({
-    sessionStats: meta?.sessionStats?.error ? null : values.sessionStats,
+    sessionStats: meta?.sessionStats?.error ? null : (session.inheritedEventCount > 0 || session.header?.isSeeded) ? ownStats(session, values.sessionStats) : values.sessionStats,
     contextPressure: meta?.contextPressure?.error ? null : values.contextPressure,
   })
 }
@@ -45,15 +47,23 @@ export function endpoint(ctx, sessions, relay, reservations, shortfall = createS
       data = JSON.parse(body)
     } catch { return reply({ error: '请求格式错误' }, 400) }
     const { sessionId, action, owner, active } = data ?? {}
+    // 分界线属于历史消息，不跟随当前的自动模式、选模或窗口开关。
+    if (action === 'resumeLines') {
+      if (relay.closed) return unloading()
+      if (!validId(sessionId)) return reply({ error: '会话标识无效' }, 400)
+      try { return reply({ sessionId, ids: await resumeLines(ctx, sessionId, sessions.resumeCounters) }) }
+      catch { return reply({ error: '续接历史暂时不可用' }, 503) }
+    }
     // 侧栏只查当前可见行，独立于模型和交接状态；不激活会话，不续期查看保护。
     if (action === 'sidebarShortfalls') {
       if (relay.closed) return unloading()
       const { ids } = data
       if (!Array.isArray(ids) || !ids.length || ids.length > 10 || !ids.every(validId) ||
           new Set(ids).size !== ids.length || Object.keys(data).length !== 2) return reply({ error: '会话列表请求无效' }, 400)
-      const flags = await Promise.all(ids.map(shortfall))
+      const flags = await Promise.all(ids.map(shortfall.details ?? shortfall))
+      const ownSteps = Object.fromEntries(ids.flatMap((id, i) => flags[i]?.ownSteps === undefined ? [] : [[id, flags[i].ownSteps]]))
       if (relay.closed) return unloading()
-      return reply({ shortfallIds: ids.filter((_, i) => flags[i]) })
+      return reply({ shortfallIds: ids.filter((_, i) => flags[i]?.short ?? flags[i]), ...(Object.keys(ownSteps).length && { ownSteps }) })
     }
     // 只匹配已登记提供商的本机目录。按提供商一次返回命中显示名的 ID，不收会话或控制参数。
     if (action === 'sidebarModels') {
@@ -91,7 +101,7 @@ export function endpoint(ctx, sessions, relay, reservations, shortfall = createS
         return reply(state())
       }
       if (action === 'setAuto' && (typeof data.enabled !== 'boolean' || !validId(data.autoRevision))) {
-        return reply({ error: '请提供本会话自动交接开关值和当前版本' }, 400)
+        return reply({ error: '请提供本会话自动模式开关值和当前版本' }, 400)
       }
       const manual = ['start', 'retry', 'continue'].includes(action)
       const prior = manual ? relay.records?.get(sessionId) : undefined
@@ -103,8 +113,8 @@ export function endpoint(ctx, sessions, relay, reservations, shortfall = createS
       if (relay.closed) return unloading()
       if (!session && manual) session = await sessions.activate(sessionId)
       if (relay.closed) return unloading()
-      if ((manual && !session) || (session && (session.id !== sessionId || ['subagent', 'side'].includes(session.header.origin)))) {
-        return reply({ error: '仅支持主会话交接' }, 409)
+      if ((manual && !session) || (session && (session.id !== sessionId || session.header.delegationDepth || ['subagent', 'side'].includes(session.header.origin)))) {
+        return reply({ error: '仅支持在主会话中操作交接或续接开关' }, 409)
       }
       // 切换偏好不读取达限投影，也不接管在途交接的焦点或票据。
       const readings = action === 'setAuto' ? {} : session ? snapshot(ctx.sessionProjections, session) : metrics({})
@@ -113,13 +123,33 @@ export function endpoint(ctx, sessions, relay, reservations, shortfall = createS
       const stillSelected = () => (!sessions.peek || sessions.peek(sessionId) === session) &&
         sameModel(route, sessions.selection?.(session).model)
       const eligible = action !== 'continue' && !!session && !!(await relay.eligible?.(route))
+      const preference = sessions.automation?.()
+      const resuming = !!route && preference?.mode === 'resume' && await matchesModel(ctx.get?.('llm'), sessions, route, isAstra)
       if (relay.closed) return unloading()
-      const autoEligible = action === 'continue' ? undefined : eligible && stillSelected()
+      const mode = preference?.mode ?? 'handoff'
+      const selected = () => (!preference || sessions.automation() === preference) && !!session && stillSelected()
+      const eligibility = () => {
+        const autoEligible = action === 'continue' ? undefined : mode === 'handoff' && eligible && selected()
+        if (mode !== 'resume') return { autoEligible }
+        const agent = ctx.agents?.get(sessionId)
+        const resumeAvailable = !!agent && agent.session === session && !!sessions.resumeReady?.(agent)
+        const resumeEligible = resuming && resumeAvailable && selected()
+        return { autoEligible, resuming, resumeAvailable, resumeEligible,
+          ...(action === 'status' && resuming && selected() && session.eventAt && { resumeProgress: sessions.resumeProgress?.(session) }) }
+      }
       if (action === 'setAuto') {
-        if (!autoEligible) return reply({ error: '仅支持当前在线的 6.3 Astra 或 gemini-4-neon-high 主会话，请刷新后重试' }, 409)
-        await relay.setAuto(sessionId, data.enabled, data.autoRevision)
+        // 未携带模式的旧客户端只能写交接开关，避免跨窗口切模式时改错偏好。
+        if (mode === 'off' || (data.automationMode ?? 'handoff') !== mode || !selected()) {
+          return reply({ error: '本会话或自动模式已变化，请刷新后重试。' }, 409)
+        }
+        const { autoEligible, resumeEligible, resumeAvailable } = eligibility()
+        if (mode === 'resume' && !resumeEligible) return reply({ error: !resuming ? '仅当前在线的 6.3 Astra 主会话可使用此开关。'
+          : !resumeAvailable ? '当前会话预设没有可用的续接服务。' : '会话已变化，请刷新后重试。' }, 409)
+        if (mode === 'handoff' && !autoEligible) return reply({ error: '仅支持当前在线的 6.3 Astra 或 gemini-4-neon-high 主会话，请刷新后重试' }, 409)
+        await relay.setAuto(sessionId, data.enabled, data.autoRevision, mode === 'resume')
         if (relay.closed) return unloading()
-        return reply({ ...state(), autoEligible: stillSelected() })
+        if (!selected()) return reply({ error: '会话或模式已变化，请刷新核对保存结果。' }, 409)
+        return reply({ ...state(), ...eligibility() })
       }
       if (manual && relay.records?.get(sessionId) !== prior) return reply({ error: '交接记录已变化，请刷新后再操作。' }, 409)
       if (action !== 'status' && data.viewing === true) relay.viewing?.(sessionId)
@@ -144,7 +174,7 @@ export function endpoint(ctx, sessions, relay, reservations, shortfall = createS
         // keeping the stop button available while the host is doing IO.
         void relay.start(session, 'manual', owner, action === 'retry', action === 'continue').catch(report)
       }
-      return reply({ ...readings, ...state(), autoEligible, ...(!session && action === 'status' && { projectionOnly: true }) })
+      return reply({ ...readings, ...state(), ...eligibility(), autoModel: eligible, ...(!session && action === 'status' && { projectionOnly: true }) })
     } catch (error) { return reply({ error: String(error?.message || error).slice(0, 500) }, 409) }
   }
 }
@@ -158,13 +188,15 @@ async function optional(label, install) {
 
 export async function apply(ctx, config = {}) {
   const sessions = createSessions(ctx)
-  await installCompression(ctx, sessions)
+  sessions.resumeCounters = createProgress()
+  const runtime = { resume: createResumeState() }
+  let compressionGate
+  await installCompression(ctx, sessions, () => compressionGate?.(), runtime.resume)
   const prompts = createPromptScope(ctx, sessions)
   installAstraImages(ctx, sessions, prompts.project)
-  const runtime = {}
   // 两个 KV 互不依赖。先等两边都结算再启用功能，不能按默认偏好抢跑。
   const [prefs, tickets] = await Promise.allSettled([
-    openSettings(ctx, runtime),
+    openSettings(ctx, runtime, limits(config)),
     Promise.resolve().then(() => ctx.storage.backend.get('json').kv.open({
       name: 'local_auto_handoff', version: 1, tables: ['jobs', 'monitor', 'reservations'], hasGlobal: false,
     })),
@@ -175,29 +207,29 @@ export async function apply(ctx, config = {}) {
   }
   if (tickets.status === 'rejected') throw tickets.reason
   const settings = prefs.value, unit = tickets.value
+  compressionGate = settings.compressionGate
   sessions.cleanupEnabled = () => settings.enabled('autoCleanup')
-  sessions.singleTurn = settings.singleTurn
+  sessions.minimumTurns = settings.minimumTurns
   sessions.minimumSteps = settings.minimumSteps
   sessions.childEnabled = () => settings.enabled('children') && !!runtime.children
-  sessions.guardChildren = (source, residents) => runtime.children?.guard(source, residents)
   sessions.revision = (source, seq, pause) => sourceRevision(ctx, source, seq, pause)
   sessions.retire = (old, next, owner) => sessions.cleanupEnabled() && retireSource(ctx, owner, old, next)
   let relay
   try {
-    runtime.relay = relay = new Relay(sessions, unit, config)
+    runtime.relay = relay = new Relay(sessions, unit, { timeoutSeconds: config.timeoutSeconds, ...settings.limits() })
     relay.afterRemoval = ids => runtime.butler?.removed(ids)
     let installing = true
     // 只重叠独立读取。子代理监听安装完毕后才恢复主票据、计时器和清理保护。
     const children = optional('子代理移植', async () => {
       const { installChildren } = await import('./modules/children/index.js')
-      return installChildren(ctx, { sessions, relay, config,
+      return installChildren(ctx, { sessions, relay, resuming: runtime.resume.active,
         enabled: () => settings.enabled('children') && (installing || !!runtime.children) })
     })
     let snapshot
     try { snapshot = await unit.loadAll() }
     finally { runtime.children = await children; installing = false }
     await relay.restore(snapshot)
-    sessions.ownership = installOwnership(ctx, relay, settings.singleTurn)
+    sessions.ownership = installOwnership(ctx, relay, settings.minimumTurns)
     sessions.moveRuns = (parent, next, ids) => {
       runtime.children?.move(parent, next, ids)
       sessions.moveSwarm?.(parent, next, ids)
@@ -211,22 +243,30 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => () => relay.close())
   // 独立于 Lite，在每次会话组装时读取已提交的原文；注册随注入作用域释放。
   await ctx.inject(['systemPrompt'], scope => prompts.register(scope, settings.prompt))
-  const shortfall = installSwarm(ctx, relay, settings.swarmPrompt, settings.singleTurn, prompts)
+  sessions.automation = settings.automation
+  sessions.resumeReady = agent => runtime.resume.ready?.(agent) ?? false
+  await ctx.inject(['llm', 'tokenMeter'], scope => installResume(scope, sessions, relay, settings, runtime.resume))
+  const shortfall = installSwarm(ctx, relay, settings.swarmPrompt, settings.minimumTurns, prompts)
+  installReceiptStream(ctx, relay)
   sessions.onEnd(event => { if (!relay.closed) void relay.end(event).catch(report) })
   // 热重载时 firstLiveSeq 可能早于插件挂载；不补跑挂载前的历史投影。
   const baseline = relay.monitorFrom
-  for (const session of ctx.sessions.list()) baseline.set(session, session.seq)
+  runtime.resetMonitor = () => {
+    for (const session of ctx.sessions.list()) baseline.set(session, session.seq)
+  }
+  runtime.resetMonitor()
   ctx.sessionProjections.onChanged((session, key, value, seq) => {
     try {
-      if (relay.closed || (key !== 'sessionStats' && key !== 'contextPressure') || seq < (baseline.get(session) ?? 0)) return
+      if (relay.closed || !keys.includes(key) || seq < (baseline.get(session) ?? 0) ||
+          settings.automation().mode !== 'handoff' || ctx.agents.get(session.id)?.status !== 'running') return
       const reason = trigger(session, key, value, seq, relay.config)
-      if (!reason || ctx.agents.get(session.id)?.status !== 'running' || !relay.mayMonitor(session, seq)) return
-      const prior = relay.records.get(session.id), revision = relay.autoRevision(session.id)
+      if (!reason || !relay.mayMonitor(session, seq)) return
+      const prior = relay.records.get(session.id), revision = relay.autoRevision(session.id), automation = settings.automation()
       // 退出投影回调后再读会话模型，避免推进同级投影游标。
       queueMicrotask(async () => {
         try {
-          const stopped = () => relay.closed || ctx.sessions.get(session.id) !== session || relay.records.get(session.id) !== prior ||
-            relay.autoRevision(session.id) !== revision
+          const stopped = () => relay.closed || seq < (baseline.get(session) ?? 0) || ctx.sessions.get(session.id) !== session || relay.records.get(session.id) !== prior ||
+            relay.autoRevision(session.id) !== revision || settings.automation() !== automation || runtime.resume.active.has(ctx.agents.get(session.id))
           if (stopped()) return
           const route = sessions.selection(session).model
           if (!await relay.eligible(route) || stopped()) return
@@ -240,7 +280,8 @@ export async function apply(ctx, config = {}) {
   })
   let installing = true
   const remove = settings.protectDelete(deletionEndpoint(ctx, relay, runtime.reservations))
-  const actions = createBotActions(ctx, { sessions, relay, settings: settings.fetch, remove })
+  const control = endpoint(ctx, sessions, relay, runtime.reservations, shortfall)
+  const actions = createBotActions(ctx, { sessions, relay, settings: settings.fetch, remove, control })
   const [butler, lite] = await Promise.all([
     optional('管家', () => installBot(ctx, () => settings.enabled('butler'), actions)),
     optional('Lite', async () => {
@@ -254,7 +295,7 @@ export async function apply(ctx, config = {}) {
   await runtime.reservations.restore()
   ctx.effect(() => ctx.connection.fetch.register({
     path: '/api/auto-handoff', methods: ['POST'], requestBody: 'buffered',
-    fetch: endpoint(ctx, sessions, relay, runtime.reservations, shortfall),
+    fetch: control,
   }), 'local-auto-handoff: controls')
   ctx.effect(() => ctx.connection.fetch.register({
     path: '/api/auto-handoff-delete', methods: ['POST'], requestBody: 'buffered',

@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { basename, dirname, join, resolve } from 'node:path'
 import { lstat, readdir, realpath, unlink } from 'node:fs/promises'
 
-import { meetsMinimum } from './modules/swarm/index.js'
+import { observedStats } from './modules/swarm/stats.js'
+import { meetsMinimum, requiredTurns } from './modules/swarm/index.js'
 
 const safeId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,160}$/.test(id)
 const generation = /^session(?:\.v[1-9]\d*)?\.jsonl(?:\.zstd)?$/
@@ -12,16 +13,10 @@ function service(ctx, name) {
   return typeof ctx.get === 'function' ? ctx.get(name) || ctx[name] : ctx[name]
 }
 
-function requiredTurns(relay) {
-  const singleTurn = relay.sessions?.singleTurn
-  if (typeof singleTurn !== 'function') return
-  const value = singleTurn()
-  return typeof value === 'boolean' ? (value ? 1 : 2) : undefined
-}
-
 // 自动清理只接受 sessionQuery 的稳定原生投影；缺少设置、投影或一致性证明都保留旧会话。
 async function qualification(ctx, relay, id) {
-  const turns = requiredTurns(relay)
+  const readTurns = relay.sessions?.minimumTurns
+  const turns = typeof readTurns === 'function' ? requiredTurns(readTurns()) : undefined
   if (turns === undefined) return { ok: false, reason: 'unverified' }
   const query = service(ctx, 'sessionQuery')
   if (typeof query?.observeSession !== 'function') return { ok: false, reason: 'unverified' }
@@ -30,15 +25,14 @@ async function qualification(ctx, relay, id) {
   catch { return { ok: false, reason: 'unverified' } }
   try {
     const projection = view?.projections
-    const stats = projection?.values?.sessionStats
     if (view?.source !== 'prepared' || view?.header?.id !== id || !projection || projection.error ||
         projection.meta?.sessionStats?.error || projection.meta?.sessionStats?.registered === false ||
         view.cursor == null || projection.asOfSeq !== view.cursor ||
-        view.persistedEventCount != null && view.persistedEventCount !== view.cursor + 1 ||
-        !Number.isSafeInteger(stats?.steps) || stats.steps < 0 ||
-        !Number.isSafeInteger(stats?.turns) || stats.turns < 0) {
+        view.persistedEventCount != null && view.persistedEventCount !== view.cursor + 1) {
       return { ok: false, reason: 'unverified' }
     }
+    const stats = await observedStats(view)
+    if (!stats) return { ok: false, reason: 'unverified' }
     if (!meetsMinimum(stats, turns, relay.sessions.minimumSteps?.())) return { ok: false, reason: 'unqualified' }
     return { ok: true }
   } finally { view?.[Symbol.dispose]?.() }
