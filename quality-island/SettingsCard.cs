@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
@@ -13,8 +14,7 @@ using System.Windows.Shapes;
 
 namespace QualityIsland
 {
-    // A single panel rather than nested Windows menus. The segmented controls
-    // stay open for live preview, and the selected thumb glides between choices.
+    // The reels preview changes in place and commit a drag only when it ends.
     public sealed partial class SettingsCard : Border
     {
         readonly StackPanel body = new StackPanel();
@@ -64,74 +64,19 @@ namespace QualityIsland
                     HorizontalAlignment = on ? HorizontalAlignment.Right : HorizontalAlignment.Left }
             };
         }
-        sealed class Segments : Border
-        {
-            readonly int[] options;
-            readonly Action<int> choose;
-            readonly double width;
-            readonly TranslateTransform glide = new TranslateTransform();
-            readonly Border thumb;
-            internal int Current { get; private set; }
+        static int WheelSteps(int delta) { return Math.Sign(delta) * Math.Max(1, Math.Abs(delta) / 120); }
 
-            internal Segments(int[] options, int current, Func<int, string> format, Action<int> choose)
-            {
-                this.options = options; this.choose = choose; Current = current;
-                width = 244.0 / options.Length;
-                var track = new Grid { Width = 244, Height = 31 };
-                thumb = new Border { Background = Art.Vertical("#758196", "#616E83"),
-                    Width = width, HorizontalAlignment = HorizontalAlignment.Left, CornerRadius = new CornerRadius(8),
-                    BorderThickness = new Thickness(1), BorderBrush = Art.Solid("#30FFFFFF"), RenderTransform = glide };
-                track.Children.Add(thumb);
-                var buttons = new UniformGrid { Rows = 1 };
-                foreach (int value in options)
-                {
-                    var label = Text(format(value), 13.5, Art.White, value != 0);
-                    label.HorizontalAlignment = HorizontalAlignment.Center;
-                    var btn = new Border { Background = Brushes.Transparent, CornerRadius = new CornerRadius(8), Child = label, Cursor = Cursors.Hand };
-                    btn.MouseEnter += (s,e) => btn.Background = Hover;
-                    btn.MouseLeave += (s,e) => btn.Background = Brushes.Transparent;
-                    btn.MouseLeftButtonUp += (s,e) => { e.Handled = true; Select(value); };
-                    buttons.Children.Add(btn);
-                }
-                track.Children.Add(buttons);
-                CornerRadius = new CornerRadius(11); Padding = new Thickness(3);
-                Background = Art.Solid("#39202B3C"); BorderBrush = Art.Solid("#24FFFFFF"); BorderThickness = new Thickness(1);
-                Margin = new Thickness(6, 3, 6, 9); Child = track;
-                MoveThumb(false);
-            }
-            void MoveThumb(bool animate)
-            {
-                int index = Array.IndexOf(options, Current);
-                bool visible = thumb.Visibility == Visibility.Visible;
-                thumb.Visibility = index < 0 ? Visibility.Hidden : Visibility.Visible;
-                if (index < 0) return;
-                if (animate && visible)
-                    glide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(width * index,
-                        TimeSpan.FromSeconds(.25)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-                else
-                {
-                    glide.BeginAnimation(TranslateTransform.XProperty, null);
-                    glide.X = width * index;
-                }
-            }
-            internal void Select(int value)
-            {
-                if (Current == value) return;
-                Current = value;
-                MoveThumb(true);
-                choose(value);
-            }
-        }
         // The selection stays in the middle. Move the numbered strip beneath it.
-        sealed class SizeReel : FrameworkElement
+        sealed class NumberReel : FrameworkElement
         {
-            const int Step = 5;
+            readonly int min, max, step;
+            readonly Func<int, string> format;
             const double Pitch = 244.0 / 5;
             static readonly Brush Track = Art.Solid("#60202B3C"), Edge = Art.Solid("#28FFFFFF");
             static readonly Brush FocusFill = Art.Vertical("#637E99", "#455F7D");
             static readonly Pen Frame = Art.Line(Edge, 1), FocusRing = Art.Line(Art.Solid("#91C9FF"), 1);
             static readonly DependencyProperty OffsetProperty = DependencyProperty.Register("Offset", typeof(double),
-                typeof(SizeReel), new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
+                typeof(NumberReel), new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
             double Offset { get { return (double)GetValue(OffsetProperty); } set { SetValue(OffsetProperty, value); } }
             readonly Action<int> preview, commit;
             double startX;
@@ -139,28 +84,36 @@ namespace QualityIsland
             bool down, moved;
             internal int Current { get; private set; }
 
-            internal SizeReel(int value, Action<int> preview, Action<int> commit)
+            internal NumberReel(int value, int min, int max, int step, Func<int, string> format, Action<int> preview, Action<int> commit)
             {
-                Current = value; this.preview = preview; this.commit = commit;
-                Width = 252; Height = 40; Margin = new Thickness(6, 3, 6, 9);
+                this.min = min; this.max = max; this.step = step; this.format = format;
+                Current = Limit(value); this.preview = preview; this.commit = commit;
+                Width = 252; Height = 40; Margin = new Thickness(6, 2, 6, 5);
                 Cursor = Cursors.SizeWE;
             }
-            static int Limit(int value) { return Math.Max(Island.MinSize, Math.Min(Island.MaxSize, value)); }
+            int Limit(int value) { return Math.Max(min, Math.Min(max, value)); }
             protected override void OnRender(DrawingContext dc)
             {
                 double mid = Width / 2, y = Height / 2;
                 dc.DrawRoundedRectangle(Track, Frame, new Rect(.5, .5, Width - 1, Height - 1), 11, 11);
                 dc.DrawRoundedRectangle(FocusFill, FocusRing, new Rect(mid - Pitch / 2, 4, Pitch, Height - 8), 8, 8);
                 dc.PushClip(new RectangleGeometry(new Rect(4, 0, Width - 8, Height)));
-                for (int i = -5; i <= 5; i++)
+                double offset = Offset;
+                int center = (int)Math.Round(-offset);
+                for (int i = center - 3; i <= center + 3; i++)
                 {
-                    double distance = i + Offset;
+                    double distance = i + offset;
                     if (Math.Abs(distance) >= 3) continue;
-                    int number = Current + i * Step;
+                    int number = Current + i * step;
                     bool selected = Math.Abs(distance) < .5;
-                    string label = number == Limit(number) ? number + "%" : "—";
+                    double x = mid + distance * Pitch;
                     if (Math.Abs(distance) > 1.5) dc.PushOpacity(.7);
-                    Art.Center(dc, Art.Text(label, selected ? 15 : 13.5, selected ? Art.White : Muted), mid + distance * Pitch, y);
+                    string label = number == Limit(number) ? format(number) : "—";
+                    var text = Art.Text(label, selected ? 15 : 13.5, selected ? Art.White : Muted, label == "立即");
+                    double scale = Math.Min(1, (Pitch - 5) / text.Width);
+                    dc.PushTransform(new ScaleTransform(scale, scale, x, y));
+                    Art.Center(dc, text, x, y);
+                    dc.Pop();
                     if (Math.Abs(distance) > 1.5) dc.Pop();
                 }
                 dc.Pop();
@@ -179,13 +132,13 @@ namespace QualityIsland
                 Current = Limit(old + delta);
                 preview(Current);
                 if (old == Current) return;
-                Settle(Offset + (Current - old) / (double)Step);
+                Settle(Offset + (Current - old) / (double)step);
                 commit(Current);
             }
             protected override void OnMouseWheel(MouseWheelEventArgs e)
             {
                 e.Handled = true;
-                if (!down) Nudge(Math.Sign(e.Delta) * Math.Max(1, Math.Abs(e.Delta) / 120));
+                if (!down) Nudge(WheelSteps(e.Delta));
             }
             protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
             {
@@ -206,10 +159,10 @@ namespace QualityIsland
                 if (!moved && Math.Abs(x - startX) < 3) return;
                 moved = true;
                 double cells = (startX - x) / Pitch;
-                cells = Math.Max(Math.Floor((Island.MinSize - origin) / (double)Step),
-                    Math.Min(Math.Ceiling((Island.MaxSize - origin) / (double)Step), cells));
+                cells = Math.Max(Math.Floor((min - origin) / (double)step),
+                    Math.Min(Math.Ceiling((max - origin) / (double)step), cells));
                 int steps = (int)Math.Round(cells, MidpointRounding.AwayFromZero);
-                int next = Limit(origin + steps * Step);
+                int next = Limit(origin + steps * step);
                 Offset = steps - cells;
                 if (Current == next) return;
                 Current = next;
@@ -224,7 +177,7 @@ namespace QualityIsland
                 Drag(x);
                 down = false;
                 ReleaseMouseCapture();
-                if (!moved) Nudge((int)Math.Round((x - Width / 2) / Pitch) * Step);
+                if (!moved) Nudge((int)Math.Round((x - Width / 2) / Pitch) * step);
                 else { Settle(Offset); if (origin != Current) commit(Current); }
             }
             protected override void OnLostMouseCapture(MouseEventArgs e)
@@ -240,42 +193,39 @@ namespace QualityIsland
             var hint = Text(active ? "当前  ·  滚轮 ±1%" : "滚轮 ±1%", 12, active ? Accent : Muted);
             hint.HorizontalAlignment = HorizontalAlignment.Right;
             body.Children.Add(Row(Size, forPinned ? "固定大小" : "未固定大小", hint, false));
-            body.Children.Add(new SizeReel(percent, value => PreviewSize(forPinned, value), value => ResizeTo(forPinned, value)));
+            body.Children.Add(new NumberReel(percent, Island.MinSize, Island.MaxSize, 5, value => value + "%",
+                value => PreviewSize(forPinned, value), value => ResizeTo(forPinned, value)));
         }
-        static Border StepButton(string sign, Action step)
+        void RefreshControls(int seconds, bool hasBusyFeed, bool dual)
         {
-            var label = Text(sign, 17, Accent, true);
-            label.HorizontalAlignment = HorizontalAlignment.Center;
-            var normal = Art.Solid("#39202B3C");
-            var button = new Border { CornerRadius = new CornerRadius(8), Width = 28, Height = 26,
-                Background = normal, Child = label, Cursor = Cursors.Hand };
-            button.MouseEnter += (s,e) => button.Background = Hover;
-            button.MouseLeave += (s,e) => button.Background = normal;
-            button.MouseLeftButtonUp += (s,e) => { e.Handled = true; step(); };
-            return button;
+            var interval = Text("", 12, Accent);
+            string unit = dual ? "s/号" : "s";
+            var reel = new NumberReel(seconds, 1, 60, 1, value => value + "s",
+                value => interval.Text = value + unit, value => RefreshEvery(value));
+            interval.Text = reel.Current + unit;
+            var hint = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            hint.Children.Add(interval);
+            hint.Children.Add(Text(hasBusyFeed ? " · 并发 1s · 收起暂停" : " · 收起暂停", 12, Muted));
+            body.Children.Add(Row(Clock, "质量刷新", hint, false));
+            body.Children.Add(reel);
         }
         void DelayControls(int ms)
         {
-            Func<int, string> duration = value => value == 0 ? "立即" : (value / 1000.0).ToString("0.#") + "s";
-            var valueLabel = Text(duration(ms), 13, Art.White);
-            valueLabel.MinWidth = 52; valueLabel.TextAlignment = TextAlignment.Center;
-            var delays = new Segments(new int[] { 0, 500, 1000, 2000, 3000, 5000 }, ms, duration, value => {
-                valueLabel.Text = duration(value);
-                CollapseAfter(value);
-            });
-            var stepper = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-            stepper.Children.Add(StepButton("−", () => delays.Select(Math.Max(0, delays.Current - 500))));
-            stepper.Children.Add(valueLabel);
-            stepper.Children.Add(StepButton("+", () => delays.Select(delays.Current + 500)));
-            body.Children.Add(Row(Collapse, "移出后收起", stepper, false));
-            body.Children.Add(delays);
+            const int tickMs = 500;
+            int ticks = (int)Math.Round(ms / (double)tickMs, MidpointRounding.AwayFromZero);
+            Func<int, string> duration = value => value == 0 ? "立即" : (value / 2.0).ToString("0.#", CultureInfo.InvariantCulture) + "s";
+            var hint = Text(duration(ticks) + "  ·  滚轮 ±0.5s", 12, Muted);
+            hint.HorizontalAlignment = HorizontalAlignment.Right;
+            body.Children.Add(Row(Collapse, "移出后收起", hint, false));
+            body.Children.Add(new NumberReel(ticks, 0, int.MaxValue / tickMs, 1, duration,
+                value => hint.Text = duration(value) + "  ·  滚轮 ±0.5s", value => CollapseAfter(value * tickMs)));
         }
         void Divider()
         {
             body.Children.Add(new Border { Background = Art.Solid("#27FFFFFF"), Height = 1, Margin = new Thickness(9, 5, 9, 5) });
         }
         public SettingsCard(int unpinnedPercent, int pinnedPercent, int seconds, bool pinned, string stamp, bool online,
-            int collapseMs = 2000, Color? tint = null, int transparency = 28, bool hasBusyFeed = false)
+            int collapseMs = 2000, Color? tint = null, int transparency = 28, bool hasBusyFeed = false, bool dual = false)
         {
             Padding = new Thickness(11, 10, 11, 9);
             Background = Art.Vertical("#454D5B", "#393F4C", "#323744");
@@ -286,7 +236,7 @@ namespace QualityIsland
             var heading = new Grid { Height = 33, Margin = new Thickness(10, 0, 10, 0) };
             var status = new Ellipse { Width = 8, Height = 8, Fill = online ? Art.Green : Muted, HorizontalAlignment = HorizontalAlignment.Left };
             heading.Children.Add(status);
-            var title = Text("质量统计", 15, Art.White);
+            var title = Text(dual ? "双号合计" : "质量统计", 15, Art.White);
             title.FontWeight = FontWeights.SemiBold; title.Margin = new Thickness(17, 0, 0, 0);
             heading.Children.Add(title);
             var time = Text(stamp == null ? "等待同步" : stamp + "  更新", 12, Muted);
@@ -302,10 +252,7 @@ namespace QualityIsland
             SizeControls(false, unpinnedPercent, !pinned);
             SizeControls(true, pinnedPercent, pinned);
             DelayControls(collapseMs);
-            var hint = Text(hasBusyFeed ? "并发 1s · 收起暂停" : "收起暂停", 12, Muted);
-            hint.HorizontalAlignment = HorizontalAlignment.Right;
-            body.Children.Add(Row(Clock, "质量刷新", hint, false));
-            body.Children.Add(new Segments(new int[] {5, 15, 30, 60}, seconds, value => value + "s", value => RefreshEvery(value)));
+            RefreshControls(seconds, hasBusyFeed, dual);
             GlassControls(tint ?? Art.ColorOf("#435167"), transparency);
             Divider();
             var quit = Row(Power, "退出灵动岛", null, true, true);

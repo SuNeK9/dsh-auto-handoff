@@ -1,0 +1,12 @@
+{
+  "qualityPath": "/api/quality",
+  "statusPath": "/api/model-status",
+  "model": "gpt-6.3-astra",
+  "accounts": [
+    { "name": "账号一", "authFile": "account-one.json" },
+    { "name": "账号二", "authFile": "account-two.json" }
+  ],
+  "usageUrl": "",
+  "providersFile": "providers.json",
+  "providerIds": []
+}

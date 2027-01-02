@@ -23,7 +23,7 @@ namespace QualityIsland
 
     public sealed class Island : Canvas
     {
-        const double W = 752, H = 148, Pad = 20, TopGap = 12;
+        const double W = Art.FaceWidth, H = 148, Pad = 20, TopGap = 12;
         internal const double FoldWidth = 220, FoldHeight = 22.5, FoldTop = 6;
         readonly GlassPane shell = new GlassPane {
             Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 18, Direction = 270, ShadowDepth = 5, Opacity = .32 }
@@ -39,7 +39,8 @@ namespace QualityIsland
         readonly PassForecast forecast = new PassForecast();
         readonly Roller[] numbers = {
             new Roller(36, Art.White), new Roller(25, Art.Secondary), new Roller(36, Art.White),
-            new Roller(36, Art.White), new Roller(36, Art.White), new Roller(25, Art.Secondary)
+            new Roller(36, Art.White), new Roller(36, Art.White), new Roller(25, Art.Secondary),
+            new Roller(36, Art.White, currency: true)
         };
         static readonly FormattedText Slash = Art.Text("/", 23, Art.Solid("#707179"));
         static readonly Brush FooterInk = Art.Solid("#D4DBE6");
@@ -63,7 +64,7 @@ namespace QualityIsland
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             water = new Layer(120, 120, dc => ball.Draw(dc, Now));
             values = new Layer(W, H, DrawValues);
-            footer = new Layer(584, 28, DrawFooter);
+            footer = new Layer(Art.FooterWidth, 28, DrawFooter);
             face.RenderTransform = zoom;
             Add(this, shell, 0, 0);
             ribbon.Background = spectrum.Brush;
@@ -73,7 +74,7 @@ namespace QualityIsland
             Add(face, water, 14, 14);
             Add(face, new Layer(W, H, Art.Labels), 0, -textLift);
             Add(face, values, 0, -textLift);
-            Add(face, footer, 120, 113 - textLift);
+            Add(face, footer, Art.FooterLeft, 113 - textLift);
             Add(face, tier, 0, 0);
             Add(this, handleHit, (Width - handleHit.Width) / 2, 0);
             LayoutShell();
@@ -113,18 +114,25 @@ namespace QualityIsland
             b.Draw(dc, x + total / 2, 92, time);
             dc.Pop();
         }
+        static void CenterNumber(DrawingContext dc, Roller number, double x, double maxWidth, double time)
+        {
+            double w = number.Width(time), scale = Math.Min(1, maxWidth / w);
+            // During a carry the incoming digits can be wider than the interpolated text.
+            bool moving = number.Moving(time);
+            if (moving) dc.PushClip(new RectangleGeometry(new Rect(x - maxWidth / 2, 62, maxWidth, 52)));
+            dc.PushTransform(new ScaleTransform(scale, scale, x, 88));
+            number.Draw(dc, x + w / 2, 88, time);
+            dc.Pop();
+            if (moving) dc.Pop();
+        }
         void DrawValues(DrawingContext dc)
         {
             double t = Now;
             CenterRatio(dc, 0, Art.Columns[0], t);
-            for (int i = 2; i <= 3; i++)
-            {
-                double x = Art.Columns[i-1], w = numbers[i].Width(t), scale = Math.Min(1, 106 / w);
-                dc.PushTransform(new ScaleTransform(scale, scale, x, 88));
-                numbers[i].Draw(dc, x + w / 2, 88, t);
-                dc.Pop();
-            }
+            CenterNumber(dc, numbers[2], Art.Columns[1], 106, t);
+            CenterNumber(dc, numbers[3], Art.Columns[2], 106, t);
             CenterRatio(dc, 4, Art.Columns[3], t);
+            CenterNumber(dc, numbers[6], Art.Columns[4], 130, t);
         }
 
         void DrawFooter(DrawingContext dc)
@@ -142,11 +150,12 @@ namespace QualityIsland
             {
                 const double clockSize = 22;
                 var stamp = Art.Text(synced, clockSize, Art.White);
-                var hint = Art.Text("· 质量 " + Seconds + "s · " + (HasBusyFeed ? "并发 1s · " : "") + action, 16, FooterInk, true);
+                var hint = Art.Text("· 质量 " + Seconds + (Dual ? "s/号 · " : "s · ") + (HasBusyFeed ? "并发 1s · " : "") + action, 16, FooterInk, true);
                 // Reserve the forecast slot so the clock stays still as the digits roll.
                 double slot = forecast.Available ? PassForecast.Width + 12 : 0;
                 const double dot = 8, gap = 9;
                 double row = slot + dot + gap + stamp.Width + gap + hint.Width;
+                dc.PushTransform(new ScaleTransform(Math.Min(1, footer.Width / row), 1, center, 14));
                 double left = center - row / 2;
                 if (forecast.Available) forecast.Draw(dc, left + PassForecast.Width / 2, 14, Now);
                 left += slot;
@@ -163,6 +172,7 @@ namespace QualityIsland
                 Art.Center(dc, stamp, x, 14 + 5 * (1-p));
                 dc.Pop();
                 Art.Center(dc, hint, x + stamp.Width / 2 + gap + hint.Width / 2, 14);
+                dc.Pop();
             }
         }
 
@@ -189,12 +199,14 @@ namespace QualityIsland
             if (expanded) Wake();
         }
 
-        public void UpdateBusy(int? count)
+        public void UpdateBusy(int? count) { UpdateCounter(numbers[4], count); }
+        public void UpdateUsage(long? totalUsd) { UpdateCounter(numbers[6], totalUsd > 0 ? totalUsd : null); }
+
+        void UpdateCounter(Roller counter, long? value)
         {
             double t = Now;
-            var concurrency = numbers[4];
-            concurrency.Set(count, t);
-            if (!concurrency.Moving(t)) return;
+            counter.SetCounter(value, t);
+            if (!counter.Moving(t)) return;
             rolling = true;
             if (expanded) Wake();
         }
@@ -268,7 +280,7 @@ namespace QualityIsland
             Wake();
         }
         internal const int MinSize = 50, MaxSize = 150;
-        internal bool HasBusyFeed;
+        internal bool HasBusyFeed, Dual;
         internal int UnpinnedPercent = 80, PinnedPercent = 80, Seconds = 5, CollapseMs = 2000;
         internal event Action SizeSelected = delegate {};
         internal event Action<int, bool> ScaleChanged = delegate {};
@@ -347,7 +359,7 @@ namespace QualityIsland
         {
             hoverDelay.Stop(); menuOpen = true;
             var menu = new SettingsCard(UnpinnedPercent, PinnedPercent, Seconds, pinned, synced,
-                expanded && !failed && synced != null, CollapseMs, shell.Tint, shell.Transparency, HasBusyFeed);
+                expanded && !failed && synced != null, CollapseMs, shell.Tint, shell.Transparency, HasBusyFeed, Dual);
             menu.PreviewGlass = (tint, transparency) => {
                 if (!expanded) Animate(true);
                 SetGlass(tint, transparency);

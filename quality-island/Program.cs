@@ -19,6 +19,8 @@ namespace QualityIsland
 {
     public sealed class Sample
     {
+        public string kind { get; set; }
+        public long? total_usd { get; set; }
         public string synced_at { get; set; }
         public int? passed { get; set; }
         public int? judged { get; set; }
@@ -32,6 +34,8 @@ namespace QualityIsland
     public sealed class QualityTier
     {
         public string tier { get; set; }
+        public string label { get; set; }
+        public double? degraded_1h_pct { get; set; }
         public double? spent_in_window { get; set; }
         public double? step_usd { get; set; }
     }
@@ -40,7 +44,9 @@ namespace QualityIsland
     internal sealed class BusyFeed
     {
         readonly string endpoint;
-        sealed class OnlineSessions { public int? totalBusy { get; set; } }
+        sealed class Provider { public string id { get; set; } public int busy { get; set; } }
+        sealed class OnlineSessions { public int? totalBusy { get; set; } public Provider[] providers { get; set; } }
+        internal string[] ProviderIds;
         static readonly HttpClient client = new HttpClient(new HttpClientHandler { UseProxy = false }) {
             Timeout = TimeSpan.FromSeconds(3)
         };
@@ -77,7 +83,13 @@ namespace QualityIsland
                         {
                             response.EnsureSuccessStatusCode();
                             var data = json.Deserialize<OnlineSessions>(await response.Content.ReadAsStringAsync());
-                            if (data != null) count = data.totalBusy;
+                            if (data != null && data.providers != null && ProviderIds != null && ProviderIds.Length > 0)
+                            {
+                                count = 0;
+                                foreach (var provider in data.providers)
+                                    if (Array.IndexOf(ProviderIds, provider.id) >= 0) count += provider.busy;
+                            }
+                            else if (data != null) count = data.totalBusy;
                         }
                     }
                     catch (Exception e) { Debug.WriteLine(e.Message); }
@@ -111,7 +123,7 @@ namespace QualityIsland
             }
         }
 
-        internal static void Start(string qualityPage, Action<Sample> publish)
+        internal static void Start(string qualityPage, Action<Sample> publish, Action<long?> publishUsage)
         {
             pageUrl = qualityPage;
             int owner = Process.GetCurrentProcess().Id;
@@ -147,7 +159,8 @@ namespace QualityIsland
                                     while ((line = await reader.ReadLineAsync()) != null)
                                     {
                                         var sample = json.Deserialize<Sample>(line);
-                                        publish(sample != null && sample.judged.HasValue ? sample : null);
+                                        if (sample != null && sample.kind == "usage") publishUsage(sample.total_usd);
+                                        else publish(sample != null && sample.judged.HasValue ? sample : null);
                                     }
                                 }
                             }
@@ -230,6 +243,8 @@ namespace QualityIsland
         DesktopWindow(Sources sources)
         {
             Title = "质量灵动岛";
+            var options = AccountSettings.Load();
+            island.Dual = options.accounts != null && options.accounts.Length > 1;
             island.HasBusyFeed = !string.IsNullOrWhiteSpace(sources.BusyUrl);
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
@@ -292,13 +307,14 @@ namespace QualityIsland
                 SetWindowLong(hwnd, -20, GetWindowLong(hwnd, -20) | 0x80 | 0x08000000);
                 EnablePinInput(hwnd);
             };
-            string quality = "正在同步…", concurrency = "—", limit = "—";
-            Action updateTitle = () => Title = "质量灵动岛  " + quality + "  并发 / 上限 " + concurrency + "/" + limit;
+            string quality = "正在同步…", concurrency = "—", limit = "—", spending = "—";
+            Action updateTitle = () => Title = (island.Dual ? "双号合计 · " : "") + "质量灵动岛  " + quality
+                + "  并发 / 上限 " + concurrency + "/" + limit + "  总消费 " + spending;
             var activity = new BusyFeed(sources.BusyUrl, count => {
                 concurrency = count.HasValue ? count.Value.ToString() : "—";
                 island.UpdateBusy(count);
                 updateTitle();
-            });
+            }) { ProviderIds = options.providerIds };
             island.RefreshChanged += value => activity.SetActive(value > 0);
             SystemEvents.DisplaySettingsChanged += Reposition;
             Closed += (s, e) => {
@@ -312,7 +328,18 @@ namespace QualityIsland
                     quality = sample == null ? "等待重新连接" : string.Format(
                         "合格率 {0:0.0}%  合格/已判 {1}/{2}  未通过 {3}  判定中 {4}  {5:HH:mm:ss}",
                         sample.pass_rate_pct, sample.passed, sample.judged, sample.failed, sample.in_progress, DateTime.Now);
-                    if (sample != null) limit = sample.concurrency_max.HasValue ? sample.concurrency_max.Value.ToString() : "—";
+                    if (sample != null)
+                    {
+                        limit = sample.concurrency_max.HasValue ? sample.concurrency_max.Value.ToString() : "—";
+                        var tier = sample.quality_tier;
+                        if (tier != null && !string.IsNullOrWhiteSpace(tier.tier))
+                            quality += "  " + (tier.label ?? tier.tier) + "档 1h降智率 " + (tier.degraded_1h_pct.HasValue
+                                ? tier.degraded_1h_pct.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "%" : "—");
+                    }
+                    updateTitle();
+                })), amount => Dispatcher.BeginInvoke(new Action(() => {
+                    spending = amount > 0 ? amount.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) + "$" : "—";
+                    island.UpdateUsage(amount);
                     updateTitle();
                 })));
             };

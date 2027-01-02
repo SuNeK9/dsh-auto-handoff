@@ -2,9 +2,9 @@
 
 # 老Mon插件
 
-**[下载质量灵动岛（Windows）](<downloads/质量灵动岛.zip?raw=true>)** · 鼠标移到屏幕顶部，即可查看合格率、质量档位、额度进度和并发数。[使用说明](<quality-island/>)
+**[下载质量灵动岛（Windows）](<downloads/质量灵动岛.zip?raw=true>)** · 鼠标移到屏幕顶部，查看合格率、档位、近一小时降智率、并发和总消费。支持单号和双号合计，双号默认每隔 2.5 秒交替刷新。右键打开设置，用滚轮调节大小、收起延时和刷新间隔。[配置与使用](<quality-island/>) · [设置菜单图](<assets/quality-island-settings.png>)
 
-<p align="center"><img src="assets/quality-island.png" alt="质量灵动岛运行截图：合格率、S 档徽章、并发数和额度进度条"></p>
+<p align="center"><img src="assets/quality-island.png" alt="质量灵动岛双号示例：S+S 档、合格率、降智率、合格与已判、未通过、判定中、并发与上限、总消费 3707$"></p>
 
 **[下载完整版 1.5.10](<downloads/老Mon正式版.zip?raw=true>)** · **[下载自动续接独立版 1.5.10](<downloads/自动续接独立版.zip?raw=true>)** · [DIY 入口](<#diy-插件>) · [版本与校验清单](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases) · [完整版安装](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)
 

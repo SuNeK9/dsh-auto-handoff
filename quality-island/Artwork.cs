@@ -43,20 +43,23 @@ namespace QualityIsland
         internal static double Limit(double x) { return Math.Min(1, Math.Max(0, x)); }
         internal static double Smooth(double x) { x = Limit(x); return x * x * (3 - 2 * x); }
 
-        internal static readonly double[] Columns = { 230, 378, 502, 646 };
-        static readonly string[] Titles = { "合格 / 已判", "未通过", "判定中", "并发 / 上限" };
-        static readonly Brush[] Tints = { Green, Coral, Blue, Violet };
+        internal const double FaceWidth = 892, FooterLeft = 140, FooterWidth = FaceWidth - FooterLeft - 60;
+        internal static readonly double[] Columns = { 230, 378, 502, 646, 802 };
+        static readonly string[] Titles = { "合格 / 已判", "未通过", "判定中", "并发 / 上限", "总消费" };
+        internal static readonly Brush Gold = Solid("#FFD05A");
+        static readonly Brush[] Tints = { Green, Coral, Blue, Violet, Gold };
         static readonly string[] Marks = {
             "M -3.8,0 L -1.1,2.8 4.2,-2.9",
             "M -2.9,-2.9 L 2.9,2.9 M -2.9,2.9 L 2.9,-2.9",
             "M 0,-4.5 L 0,0 3.3,2.1",
-            "M -8.6,-3.5 L 0,-8.3 8.6,-3.5 0,1 Z M -8.6,1 L 0,5.4 8.6,1 M -8.6,5.1 L 0,9.5 8.6,5.1"
+            "M -8.6,-3.5 L 0,-8.3 8.6,-3.5 0,1 Z M -8.6,1 L 0,5.4 8.6,1 M -8.6,5.1 L 0,9.5 8.6,5.1",
+            "M 2.6,-3.2 C 1.2,-4.5 -2.8,-4.3 -2.8,-2 C -2.8,.6 2.8,-.6 2.8,2 C 2.8,4.3 -1.2,4.5 -2.6,3.2 M 0,-5.2 V 5.2"
         };
 
         internal static void Labels(DrawingContext dc)
         {
             var divider = Vertical("#0EFFFFFF", "#30FFFFFF", "#0EFFFFFF");
-            foreach (double x in new[] { 316.0, 440, 564 })
+            foreach (double x in new[] { 316.0, 440, 564, 728 })
                 dc.DrawRectangle(divider, null, new Rect(x, 36, 1, 76));
             for (int i = 0; i < Titles.Length; i++)
             {
@@ -65,8 +68,8 @@ namespace QualityIsland
                 Center(dc, title, x + 13, 47);
                 dc.PushTransform(new TranslateTransform(x - title.Width / 2 - 4, 47));
                 var pen = Line(Tints[i], 1.85);
-                if (i < 3) dc.DrawEllipse(null, pen, new Point(), 8.4, 8.4);
-                dc.DrawGeometry(null, pen, Geometry.Parse(Marks[i]));
+                if (i != 3) dc.DrawEllipse(null, pen, new Point(), 8.4, 8.4);
+                dc.DrawGeometry(null, i == 4 ? Line(Gold, 1.45) : pen, Geometry.Parse(Marks[i]));
                 dc.Pop();
             }
         }
@@ -79,26 +82,37 @@ namespace QualityIsland
         const string Dash = "—";
         readonly FormattedText[] glyphs = new FormattedText[12];
         readonly double size;
-        readonly bool percent;
+        readonly bool percent, currency;
+        static readonly FormattedText Dollar = Art.Text("$", 32, Art.Gold);
         string from = Dash, to = Dash;
-        double? previous;
         double start = -10, digitGap, span;
         int direction, changes;
 
-        internal Roller(double fontSize, Brush brush, bool percent = false)
+        internal Roller(double fontSize, Brush brush, bool percent = false, bool currency = false)
         {
             this.size = fontSize;
             this.percent = percent;
+            this.currency = currency;
             const string digits = "0123456789.—";
             for (int i = 0; i < digits.Length; ++i) glyphs[i] = Art.Text(digits[i].ToString(), size, brush);
         }
-        // Return the next field's start time, consuming no delay for unchanged values.
+        // Keep all Int64 digits, including totals beyond the precision of a double.
+        internal double SetCounter(long? value, double time)
+        {
+            string suffix = currency ? "$" : "";
+            return Set(value.HasValue ? value.Value.ToString(CultureInfo.InvariantCulture) + suffix : Dash, time);
+        }
         internal double Set(double? value, double time)
         {
-            string next = value.HasValue ? value.Value.ToString(percent ? "0.0" : "0", CultureInfo.InvariantCulture) : Dash;
+            return Set(value.HasValue ? value.Value.ToString(percent ? "0.0" : "0", CultureInfo.InvariantCulture) : Dash, time);
+        }
+        // Return the next field's start time, consuming no delay for unchanged values.
+        double Set(string next, double time)
+        {
             if (next == to) return time;
-            direction = previous.HasValue && value < previous ? -1 : 1;
-            previous = value;
+            // All counters are non-negative with a fixed number of fractional places.
+            bool smaller = next.Length < to.Length || (next.Length == to.Length && string.CompareOrdinal(next, to) < 0);
+            direction = to != Dash && next != Dash && smaller ? -1 : 1;
             from = to; to = next; start = time;
             changes = 0;
             for (int i = 0; i < Math.Max(from.Length, to.Length); ++i)
@@ -108,7 +122,7 @@ namespace QualityIsland
             return time + span + (from == Dash ? .035 : .065);
         }
         internal bool Moving(double t) { return t - start < .53 + span; }
-        FormattedText Glyph(char c) { return glyphs[c == '—' ? 11 : c == '.' ? 10 : c - '0']; }
+        FormattedText Glyph(char c) { return c == '$' ? Dollar : glyphs[c == '—' ? 11 : c == '.' ? 10 : c - '0']; }
         double Measure(string s)
         {
             double w = 0;
@@ -212,13 +226,30 @@ namespace QualityIsland
 
     internal sealed class TierDisplay : Canvas
     {
-        static readonly Brush Gold = Art.Solid("#FFD05A"), Purple = Art.Solid("#BC8CFF"),
-            Sky = Art.Solid("#65CDFF"), Mint = Art.Solid("#61E4AF");
+        static readonly Brush Purple = Art.Solid("#BC8CFF"), Sky = Art.Solid("#65CDFF"), Mint = Art.Solid("#61E4AF");
         static readonly Brush Track = Art.Solid("#3CFFFFFF"), Ink = Art.Solid("#14192A");
         static readonly Brush Gloss = Art.Vertical("#77FFFFFF", "#00FFFFFF", "#20000000");
         static readonly Pen Edge = Art.Line(Art.Solid("#E6182030"), 2.5);
-        static readonly Point Badge = new Point(116, 31);
-        static readonly Rect Bar = new Rect(140, 129, 552, 6);
+        static readonly Rect SingleBadge = new Rect(99, 14, 34, 34), DualBadge = new Rect(87, 13, 58, 28);
+        static readonly Rect BrainBounds = new Rect(96, 100, 42, 42 * 31.0 / 32);
+        static readonly Point RateBadge = new Point(117, 115.5);
+        static readonly ImageSource Brain = LoadBrain();
+        static readonly Brush RateInk = Art.Solid("#230F24");
+        static readonly Pen RateHalo = Art.Line(Art.Solid("#FFF4F7"), 2.8);
+        static readonly Geometry RateArrow = Geometry.Parse("M127.5,127 H132.5 V133 H137 L130,141 123,133 H127.5 Z");
+        static readonly Pen RateArrowEdge = Art.Line(RateInk, 3);
+        internal static readonly Rect Bar = new Rect(Art.FooterLeft, 129, Art.FooterWidth, 6);
+
+        static ImageSource LoadBrain()
+        {
+            using (var png = typeof(TierDisplay).Assembly.GetManifestResourceStream("QualityIsland.Brain.png"))
+            {
+                var image = System.Windows.Media.Imaging.BitmapFrame.Create(png,
+                    System.Windows.Media.Imaging.BitmapCreateOptions.None, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                image.Freeze();
+                return image;
+            }
+        }
 
         // A seamless band: a tiny glint trails the brighter leading edge. Only
         // the brush moves, so the quota endpoint never drifts with the light.
@@ -226,7 +257,7 @@ namespace QualityIsland
         readonly TranslateTransform sweep = new TranslateTransform();
         readonly LinearGradientBrush flow = new LinearGradientBrush {
             MappingMode = BrushMappingMode.Absolute, SpreadMethod = GradientSpreadMethod.Repeat,
-            StartPoint = new Point(140, 132), EndPoint = new Point(140 + Period, 132),
+            StartPoint = new Point(Bar.X, 132), EndPoint = new Point(Bar.X + Period, 132),
             GradientStops = {
                 new GradientStop(Art.ColorOf("#F5A920"), 0),
                 new GradientStop(Art.ColorOf("#FFCE41"), .22),
@@ -242,8 +273,10 @@ namespace QualityIsland
         };
         const double TravelSeconds = .85;
         readonly RectangleGeometry fill = new RectangleGeometry(Bar, Bar.Height / 2, Bar.Height / 2);
-        string rank;
-        double? used, target;
+        string rank, label;
+        double? used, target, degraded;
+        FormattedText rateValue;
+        Geometry rateOutline;
         double from, travelStart;
 
         readonly GoldSparks sparks = new GoldSparks { Visibility = Visibility.Hidden };
@@ -279,9 +312,23 @@ namespace QualityIsland
         internal void Set(QualityTier data, double time)
         {
             string next = data == null ? "" : (data.tier ?? "").Trim().ToUpperInvariant();
+            string nextLabel = data == null || string.IsNullOrWhiteSpace(data.label) ? next : data.label.Trim().ToUpperInvariant();
             double? fraction = data != null && data.spent_in_window.HasValue && data.step_usd > 0
                 ? Art.Limit(data.spent_in_window.Value / data.step_usd.Value) : (double?)null;
-            if (rank == next && target == fraction) return;
+            double? rate = data == null ? null : data.degraded_1h_pct;
+            if (rank == next && label == nextLabel && target == fraction && degraded == rate) return;
+            if (rateValue == null || rate != degraded)
+            {
+                degraded = rate;
+                string digits = rate.HasValue
+                    ? Math.Round(rate.Value, MidpointRounding.AwayFromZero).ToString("00", CultureInfo.InvariantCulture)
+                    : "—";
+                rateValue = Art.Text(digits, digits.Length > 2 ? 15.5 : 20, RateInk);
+                rateValue.SetFontWeight(FontWeights.Bold);
+                rateOutline = rateValue.BuildGeometry(new Point(RateBadge.X - rateValue.Width / 2,
+                    RateBadge.Y - rateValue.Height / 2));
+                rateOutline.Freeze();
+            }
             if (target != fraction)
             {
                 // Retarget from the current frame, not the previous destination.
@@ -292,27 +339,48 @@ namespace QualityIsland
                 travelStart = time;
             }
             rank = next;
+            label = nextLabel;
             PositionFill();
             InvalidateVisual();
+        }
+        void DrawBadge(DrawingContext dc, Brush color)
+        {
+            bool dual = label.Length > 1;
+            var box = dual ? DualBadge : SingleBadge;
+            double radius = box.Height / 2, x = box.X + box.Width / 2, y = box.Y + radius;
+            dc.DrawRoundedRectangle(color, Edge, box, radius, radius);
+            box.Inflate(-1, -1);
+            dc.DrawRoundedRectangle(Gloss, null, box, radius - 1, radius - 1);
+            var text = Art.Text(label, dual ? 20 : 24, Ink);
+            text.SetFontWeight(FontWeights.Bold);
+            double scale = Math.Min(1, (box.Width - 10) / text.Width);
+            dc.PushTransform(new ScaleTransform(scale, scale, x, y));
+            Art.Center(dc, text, x, y - 1);
+            dc.Pop();
+        }
+        void DrawDegradedRate(DrawingContext dc)
+        {
+            dc.DrawImage(Brain, BrainBounds);
+            dc.DrawGeometry(null, RateArrowEdge, RateArrow);
+            dc.DrawGeometry(Art.Gold, null, RateArrow);
+            dc.DrawGeometry(null, RateHalo, rateOutline);
+            Art.Center(dc, rateValue, RateBadge.X, RateBadge.Y);
         }
         protected override void OnRender(DrawingContext dc)
         {
             Brush color;
             switch (rank)
             {
-                case "S": color = Gold; break;
+                case "S": color = Art.Gold; break;
                 case "A": color = Purple; break;
                 case "B": color = Sky; break;
                 case "C": color = Mint; break;
                 default: color = Art.Blue; break;
             }
-            if (!string.IsNullOrEmpty(rank))
+            if (!string.IsNullOrEmpty(label))
             {
-                dc.DrawEllipse(color, Edge, Badge, 17, 17);
-                dc.DrawEllipse(Gloss, null, Badge, 16, 16);
-                var letter = Art.Text(rank, 24, Ink);
-                letter.SetFontWeight(FontWeights.Bold);
-                Art.Center(dc, letter, Badge.X, Badge.Y - 1);
+                DrawBadge(dc, color);
+                DrawDegradedRate(dc);
             }
             if (!used.HasValue) return;
             double radius = Bar.Height / 2;
@@ -357,7 +425,7 @@ namespace QualityIsland
                 dc.Pop();
             }
             // Keep the outermost sparks inside the rounded cap at full quota.
-            double room = Math.Min(1, (706 - Canvas.GetLeft(this) - Origin.X) / 38);
+            double room = Math.Min(1, (TierDisplay.Bar.Right + 14 - Canvas.GetLeft(this) - Origin.X) / 38);
             for (int i = 0; i < 22; ++i)
             {
                 double cycle = i < 16 ? time / (.36 + .063 * (i % 5)) + i * .618 : time / .74 + .018 * i;

@@ -8,6 +8,18 @@ using System.Windows.Media;
 
 namespace QualityIsland
 {
+    internal sealed class AccountSettings
+    {
+        public object[] accounts { get; set; }
+        public string[] providerIds { get; set; }
+        internal static AccountSettings Load()
+        {
+            string file = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "accounts.json");
+            return File.Exists(file) ? new JavaScriptSerializer().Deserialize<AccountSettings>(File.ReadAllText(file))
+                : new AccountSettings();
+        }
+    }
+
     internal sealed class Sources
     {
         public string QualityPage { get; set; }
@@ -35,7 +47,7 @@ namespace QualityIsland
             panel.Children.Add(new TextBlock { Text = "并发接口网址（选填）", FontWeight = FontWeights.SemiBold });
             var busy = Field(sources.BusyUrl);
             panel.Children.Add(busy);
-            panel.Children.Add(new TextBlock { Text = "请先在 Ego 中登录质量页。按住 Shift 启动可更改地址。",
+            panel.Children.Add(new TextBlock { Text = "单号请先在 Ego 登录。双号按说明配置 accounts.json。按住 Shift 启动可更改地址。",
                 Foreground = Brushes.DimGray, FontSize = 13, TextWrapping = TextWrapping.Wrap });
             var start = new Button { Content = "保存并启动", IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right,
                 Padding = new Thickness(18, 6, 18, 6), Margin = new Thickness(0, 20, 0, 0) };

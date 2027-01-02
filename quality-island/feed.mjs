@@ -1,19 +1,25 @@
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { combineAccounts, readQuality } from './accounts.mjs';
 
-let qualityURL;
-// ego-browser can buffer stdout until the module exits. The pipe streams every
-// sample immediately and its closure also tells the worker when to finish.
+const usageFile = fileURLToPath(new URL('./usage.py', import.meta.url));
+const configFile = new URL('./accounts.json', import.meta.url);
 const channel = createConnection(String.raw`\\.\pipe\quality-island-${globalThis.islandOwner}`);
 const closed = new Promise(resolve => channel.once('close', resolve));
 channel.on('error', () => channel.destroy());
-let task, timer, busy = false;
+let task, timer, source, pageUrl, tiers, navigate = true;
+let stepMs = 0, lastStart = 0, next = 0, slots = [];
 
-try {
-  await once(channel, 'connect');
-  task = await createTaskSpace(`quality-island-feed-${globalThis.islandOwner}`);
-  const page = task.page('p1');
+function publish(data) {
+  if (!channel.destroyed) channel.write(JSON.stringify(data) + '\n');
+}
+
+// The original single-account setup uses the summary the signed-in page loads.
+async function watchSummary(page) {
   await page.cdp('Page.addScriptToEvaluateOnNewDocument', {
     source: `
       window.__qualityIslandSummary = null;
@@ -33,58 +39,99 @@ try {
       };
     `,
   });
+}
 
-  let navigate = true;
-  async function sample() {
-    if (busy || channel.destroyed) return;
-    busy = true;
-    lastStart = Date.now();
-    try {
-      if (navigate) await page.goto(qualityURL);
-      else await page.reload();
-      await page.waitForFunction(() => window.__qualityIslandSummary != null, undefined, { timeout: 4500 });
-      const s = await page.evaluate(() => window.__qualityIslandSummary);
-      const tier = s.quality_tier;
-      navigate = false;
-      channel.write(JSON.stringify({
-        synced_at: new Date().toISOString(),
-        passed: s.passed, judged: s.judged, failed: s.failed,
-        in_progress: s.in_progress, concurrency_max: s.concurrency_max ?? tier?.concurrency ?? null,
-        pass_rate_pct: s.pass_rate_pct,
-        quality_tier: tier ? {
-          tier: tier.tier ?? null,
-          spent_in_window: tier.spent_in_window ?? null,
-          step_usd: tier.step_usd ?? null,
-        } : null,
-      }) + '\n');
-    } catch {
-      navigate = true;
-      if (!channel.destroyed) channel.write('{"error":"summary unavailable"}\n');
-    } finally {
-      busy = false;
-      schedule();
+async function fromPage(page) {
+  if (navigate) await page.goto(pageUrl);
+  else await page.reload();
+  await page.waitForFunction(() => window.__qualityIslandSummary != null, undefined, { timeout: 4500 });
+  const summary = await page.evaluate(() => window.__qualityIslandSummary);
+  navigate = false;
+  return { summary };
+}
+
+function sampleUsage(slot) {
+  if (!source?.usageUrl || slot.usage) return;
+  slot.usage = execFile('python', ['-B', usageFile, String(slot.index)], { windowsHide: true, timeout: 12000 }, (error, output) => {
+    slot.usage = null;
+    if (error || !output.trim() || !Number.isFinite(Number(output))) return;
+    slot.spend = Number(output);
+    if (slots.every(s => s.spend !== null)) {
+      const total = slots.reduce((sum, s) => sum + s.spend, 0);
+      publish({ kind: 'usage', total_usd: Math.round(total) });
     }
-  }
+  });
+}
 
-  let intervalMs = 0, lastStart = 0;
+async function sampleQuality(page, slot, refreshTiers) {
+  if (slot.reading) return;
+  slot.reading = true;
+  try {
+    const result = source
+      ? await readQuality(page, source, slot.account, refreshTiers, new URL(pageUrl).origin)
+      : await fromPage(page);
+    slot.summary = result.summary;
+    if (refreshTiers) tiers = result.tiers;
+    if (slots.every(s => s.summary)) publish(combineAccounts(slots.map(s => s.summary), tiers));
+  } catch {
+    navigate = true;
+    slot.summary = null;
+    publish({ error: 'summary unavailable' });
+  } finally {
+    slot.reading = false;
+  }
+}
+
+try {
+  await once(channel, 'connect');
+  try {
+    source = JSON.parse((await readFile(configFile, 'utf8')).replace(/^\uFEFF/, ''));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  slots = (source?.accounts ?? [null]).map((account, index) => ({ account, index, summary: null, spend: null }));
+  task = await createTaskSpace(`quality-island-feed-${globalThis.islandOwner}`);
+  const page = task.page('p1');
+  if (!source) await watchSummary(page);
+  let opening = false;
+  async function tick() {
+    if (!stepMs || opening || channel.destroyed) return;
+    if (source && navigate) {
+      opening = true;
+      try {
+        await page.goto(new URL('/', pageUrl).href);
+        navigate = false;
+      } catch {
+        lastStart = Date.now();
+        publish({ error: 'page unavailable' });
+        schedule();
+        return;
+      } finally { opening = false; }
+      if (!stepMs || channel.destroyed) return;
+    }
+    const slot = slots[next];
+    next = (next + 1) % slots.length;
+    lastStart = Date.now();
+    schedule();
+    sampleUsage(slot);
+    void sampleQuality(page, slot, next === 0);
+  }
   function schedule() {
     clearTimeout(timer);
-    if (!busy && intervalMs && !channel.destroyed) {
-      timer = setTimeout(sample, Math.max(0, lastStart + intervalMs - Date.now()));
-    }
+    if (stepMs && !channel.destroyed) timer = setTimeout(tick, Math.max(0, lastStart + stepMs - Date.now()));
   }
-  // A zero interval pauses sampling while the panel is folded.
   const controls = createInterface({ input: channel, crlfDelay: Infinity });
   controls.on('line', line => {
-    const { pageUrl, seconds } = JSON.parse(line);
-    qualityURL = pageUrl;
-    intervalMs = seconds * 1000;
+    const message = JSON.parse(line);
+    pageUrl = message.pageUrl;
+    stepMs = message.seconds * 1000 / slots.length;
     schedule();
   });
   await closed;
   controls.close();
 } finally {
   clearTimeout(timer);
+  for (const slot of slots) slot.usage?.kill();
   channel.destroy();
   await task?.finish({ keep: [] });
 }
