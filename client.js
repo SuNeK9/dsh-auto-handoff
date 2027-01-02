@@ -375,6 +375,27 @@ window.__ModuleLoader__.load({
     const frameShape = `border-radius:19px;
       @supports (corner-shape:superellipse(1.45)) { border-radius:26px; corner-shape:superellipse(1.45); }`;
     const windowStyle = `
+      /* 只修饰原生轮次导航，保留其虚拟列表、预览、键盘、加载及渐隐逻辑。 */
+      [data-conversation-scroll] nav[data-mon-turn-rail] { display:block; width:var(--mon-rail-width); }
+      nav[data-mon-turn-rail=right] { right:var(--mon-rail-inset); }
+      nav[data-mon-turn-rail=left] { left:var(--mon-rail-inset); }
+      [data-conversation-scroll] nav[data-mon-turn-rail=hidden] { display:none; }
+      nav[data-mon-turn-rail] > [role=tooltip] { max-width:var(--mon-rail-preview); }
+      nav[data-mon-turn-rail] button[data-index]::before,
+      nav[data-mon-turn-rail] button[data-index]::after { max-width:100%; }
+      @media (forced-colors:none) {
+        nav[data-mon-turn-rail] button[data-index]::before {
+          background:color-mix(in srgb,var(--dsw-alias-label-primary,CanvasText) 68%,transparent); opacity:1; }
+        nav[data-mon-turn-rail] button[data-index][aria-describedby]::before {
+          background:var(--dsw-alias-label-primary,CanvasText); }
+        nav[data-mon-turn-rail] button[data-index][aria-current=true]::before {
+          background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2875ee) 80%,var(--dsw-alias-label-primary,CanvasText)); height:3px; }
+        nav[data-mon-turn-rail] button[data-index]:focus-visible::before { background:var(--dsw-focus-ring-color,Highlight); }
+      }
+      @media (forced-colors:active) {
+        nav[data-mon-turn-rail] button[data-index]::before { forced-color-adjust:none; background:CanvasText; opacity:1; }
+        nav[data-mon-turn-rail] button[data-index][aria-current=true]::before { background:Highlight; height:3px; }
+      }
       .mon-child-wave { position:fixed; inset:0; z-index:2147483647; pointer-events:none; user-select:none;
         overflow:clip; ${frameShape}
         box-shadow:inset 0 0 0 3px #238bff,inset 0 0 14px 3px #198bff9e,inset 0 0 28px 5px #176bff36; }
@@ -4848,7 +4869,81 @@ window.__ModuleLoader__.load({
         '[data-row-key^="session:"],[data-row-key^="workspace:"],template[data-mon-session],template[data-mon-child]')) return node;
     }
 
+    // 原生导航被容器查询隐藏时，虚拟列表里还没有按钮。按稳定的槽和刻度容器识别，不依赖语言或 CSS 哈希。
+    function mountTurnRails() {
+      const selector = '[class$="_slot"] > nav[aria-label][class$="_frame"]';
+      const parts = 'nav[aria-label],[data-width-handle],[data-chat-flow]:not([data-step-process-content])';
+      const rails = new Map(), sizes = new Map();
+      function clear(nav) {
+        nav.removeAttribute('data-mon-turn-rail');
+        for (const name of ['width', 'inset', 'preview']) nav.style.removeProperty(`--mon-rail-${name}`);
+      }
+      function measure({ slot, scroll, column, handle, side }) {
+        const view = scroll.getBoundingClientRect(), text = column.getBoundingClientRect();
+        if (!view.width || !text.width) return;
+        // 按宿主原来的方向，从滚动区内沿向正文计距。DOMRect 含 CSS 缩放，clientWidth 已扣掉滚动条。
+        const zoom = scroll.currentCSSZoom || 1, left = side === 'left';
+        const edge = view.left + (scroll.clientLeft + (left ? 0 : scroll.clientWidth)) * zoom;
+        const distance = x => (left ? x - edge : edge - x) / zoom;
+        const anchor = distance(slot.getBoundingClientRect()[side]);
+        let start = Math.max(0, anchor), end = distance(text[side]);
+        const grip = handle?.getBoundingClientRect();
+        if (grip?.width) {
+          const outer = distance(grip[side]), inner = distance(left ? grip.right : grip.left);
+          // 手柄刚出现时外沿可能只剩十几像素；此时改用手柄和正文之间的留白。
+          if (outer - start >= 20) end = Math.min(end, outer);
+          else if (inner > start && outer < end) start = inner;
+        }
+        const width = Math.min(28, Math.floor(end - start) - 4);
+        if (width < 16) return;
+        const offset = start + Math.min(12, end - start - width - 2);
+        return { width, inset: offset - anchor, preview: Math.max(0, scroll.clientWidth - offset - width - 18) };
+      }
+      const resize = new ResizeObserver(entries => {
+        let changed = false;
+        for (const { target, contentRect } of entries) {
+          if (sizes.get(target) === contentRect.width) continue; // 流式回复只增长高度。
+          sizes.set(target, contentRect.width);
+          changed = true;
+        }
+        if (!changed) return;
+        const readings = Array.from(rails, ([nav, item]) => [nav, item.side, measure(item)]);
+        for (const [nav, side, layout] of readings) {
+          const mode = layout ? side : 'hidden';
+          if (nav.dataset.monTurnRail !== mode) nav.dataset.monTurnRail = mode;
+          if (layout) for (const [name, value] of Object.entries(layout)) setVar(nav, `--mon-rail-${name}`, `${value}px`);
+        }
+      });
+      function sync() {
+        const previous = new Set(rails.keys());
+        resize.disconnect(); sizes.clear(); rails.clear();
+        for (const nav of document.querySelectorAll(selector)) {
+          const slot = nav.parentElement, scroll = slot.closest('[data-conversation-scroll]');
+          const body = scroll?.closest('[data-conversation-content]');
+          if (!body || !nav.querySelector(':scope > [class*="_scroller"] > [class$="_marks"]')) continue;
+          const column = slot.parentElement.querySelector('[data-chat-flow]:not([data-step-process-content])');
+          if (!column) continue;
+          const side = body.hasAttribute('data-conversation-variant') ? 'left' : 'right';
+          const handle = body.querySelector(`:scope > [data-width-handle="${side}"]`);
+          previous.delete(nav);
+          rails.set(nav, { slot, scroll, column, handle, side });
+          for (const node of [slot, scroll, column, handle]) if (node) resize.observe(node);
+        }
+        for (const nav of previous) clear(nav);
+      }
+      const relevant = n => n.nodeType === 1 && (n.matches(parts) || (n.firstElementChild && n.querySelector(parts)));
+      const contains = nodes => Array.prototype.some.call(nodes, relevant);
+      sync();
+      return {
+        update(batch) {
+          if (batch.some(m => m.type === 'childList' && (contains(m.addedNodes) || contains(m.removedNodes)))) sync();
+        },
+        close() { resize.disconnect(); for (const nav of rails.keys()) clear(nav); },
+      };
+    }
+
     function mountRowLights(signals, hover) {
+      const turnRails = typeof ResizeObserver === 'function' ? mountTurnRails() : null;
       const keyed = '[role=treeitem][data-row-key^="session:"]', marker = 'template[data-mon-session]';
       const childMarker = 'template[data-mon-child]', activity = '[data-activity-row]';
       const targets = `${keyed},${marker},${childMarker},${activity},${listRoots}`;
@@ -5005,6 +5100,7 @@ window.__ModuleLoader__.load({
         (n.matches(targets) || (n.firstElementChild && n.querySelector(targets)));
       const containsRows = nodes => Array.prototype.some.call(nodes, relevant);
       const observer = new MutationObserver(batch => {
+        turnRails?.update(batch);
         for (const { target, type, addedNodes, removedNodes } of batch) {
           const layer = rows.get(target)?.layer;
           if (type === 'attributes' || (layer && layer.parentNode !== target) || containsRows(addedNodes) || containsRows(removedNodes)) return sync();
@@ -5018,6 +5114,7 @@ window.__ModuleLoader__.load({
         hover.place = undefined;
         reasons.close();
         observer.disconnect();
+        turnRails?.close();
         for (const dispose of scrollers.values()) dispose();
         scrollers.clear();
         signals.orderPanel(new Set());
