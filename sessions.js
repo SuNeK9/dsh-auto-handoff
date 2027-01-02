@@ -3,6 +3,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute, relative, sep } from 'node:path'
 import { answer, assistantText } from './document.js'
 import { checkDescendants, checkMainJobs } from './modules/children/gate.js'
+import { createModelNames } from './modules/resume/resume.js'
 
 function requireText(value, name) {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${name}不能为空`)
@@ -290,27 +291,6 @@ export function createSessions(ctx) {
     return { ...(agentPreset && { agentPreset }), ...(model && { model }) }
   }
 
-  // 部分路由把可读名称与内部 ID 分开。整批缓存本机目录，绝不向模型发送内容。
-  const catalogs = new Map()
-  async function matchesDisplayName(route, matches) {
-    if (!route?.provider || !route.model) return false
-    const llm = ctx.get?.('llm')
-    if (typeof llm?.listModels !== 'function') return false
-    const provider = route.provider
-    let hit = catalogs.get(provider)
-    if (!hit || hit.until < Date.now()) {
-      let timer
-      const promise = Promise.race([
-        Promise.resolve().then(() => llm.listModels(provider)),
-        new Promise(resolve => { timer = setTimeout(() => resolve([]), 1800) }),
-      ]).then(rows => new Map(rows.filter(r => r.provider === provider).map(r => [r.id, r.name])))
-        .catch(() => new Map()).finally(() => clearTimeout(timer))
-      hit = { until: Date.now() + 60000, promise }
-      catalogs.set(provider, hit)
-    }
-    return matches((await hit.promise).get(route.model))
-  }
-
   function mainDirectory(workspace) {
     return workspace.path ?? registry.environments.mainDirectory(workspace.defaultEnvironmentId)
   }
@@ -514,7 +494,7 @@ export function createSessions(ctx) {
     })
   }
 
-  const api = { get, peek, activate, describe, selection, matchesDisplayName, resetModelNames: () => catalogs.clear(), prompt, create, verify,
+  const api = { get, peek, activate, describe, selection, ...createModelNames(ctx), prompt, create, verify,
     goalRef, disarmGoal, pauseGoal, checkGoalStopped, onEnd: (fn, enabled) => observeEnds(ctx, fn, enabled),
     async checkMainJobs(source, stillCurrent) {
       return checkMainJobs(ctx, check(source), stillCurrent)

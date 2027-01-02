@@ -8,18 +8,18 @@ const omit = part => appParts.has(part?.name) && !part.complete && !part.retire 
 
 function simplify(assembly, hide, hint) {
   if ((!hide && !hint) || !Array.isArray(assembly?.sections) || !Array.isArray(assembly.contexts)) return assembly
-  const sections = assembly.sections.filter(part => !(hide && omit(part)))
-  const contexts = hide ? assembly.contexts.filter(part => !omit(part)) : assembly.contexts
+  const visible = list => hide && list.some(omit) ? list.filter(part => !omit(part)) : list
+  const sections = visible(assembly.sections), contexts = visible(assembly.contexts)
   if (hint) {
     const index = sections.findIndex(part => part?.name === 'tool:pwsh' && !part.retire && !part.complete)
     const part = sections[index]
     if (typeof part?.text === 'string' && part.text.trim() && !part.text.includes(hint)) {
-      sections[index] = { ...part, text: `${part.text}\n${hint}` }
-      return { ...assembly, sections, contexts }
+      const next = sections === assembly.sections ? sections.slice() : sections
+      next[index] = { ...part, text: `${part.text}\n${hint}` }
+      return { ...assembly, sections: next, contexts }
     }
   }
-  if (sections.length === assembly.sections.length && contexts.length === assembly.contexts.length) return assembly
-  return { ...assembly, sections, contexts }
+  return sections === assembly.sections && contexts === assembly.contexts ? assembly : { ...assembly, sections, contexts }
 }
 
 // 每块有独立的可选注入。服务缺席时等待，撤销时作废本轮令牌，重供时重新挂载。

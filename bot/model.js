@@ -98,26 +98,22 @@ const INVALID_MEMORY = '模型返回的记忆格式或内容不安全，原记�
 const SENSITIVE = '检测到可能的密码或凭据，请移除敏感信息后重试。'
 
 class BotError extends Error {}
-function cancelled() {
-  const error = new BotError('模型请求已取消。')
-  error.name = 'AbortError'
-  return error
-}
+const checkSignal = signal => { if (signal?.aborted) throw cancelled() }
+const incomplete = () => { throw new BotError(INCOMPLETE) }
+const cancelled = () => Object.assign(new BotError('模型请求已取消。'), { name: 'AbortError' })
 
 // 不转发提供方异常、失败块、signal.reason 或请求元数据，连同 cause 一起隔离。
 async function guarded(task, signal, fallback) {
-  if (signal?.aborted) throw cancelled()
-  let stop
+  checkSignal(signal)
+  const { promise, reject } = Promise.withResolvers()
+  const stop = () => reject(cancelled())
   try {
-    const abort = new Promise((_, reject) => {
-      stop = () => reject(cancelled())
-      signal?.addEventListener('abort', stop, { once: true })
-    })
-    const value = await Promise.race([task(), abort])
-    if (signal?.aborted) throw cancelled()
+    signal?.addEventListener('abort', stop, { once: true })
+    const value = await Promise.race([task(), promise])
+    checkSignal(signal)
     return value
   } catch (error) {
-    if (signal?.aborted) throw cancelled()
+    checkSignal(signal)
     if (error instanceof BotError) throw error
     throw new BotError(fallback)
   } finally {
@@ -182,27 +178,29 @@ function displayHintFor(model, name) {
   if (validDisplayHint(leaf)) return leaf
 }
 
-async function catalog(llm, forDisplay = false) {
-  if (!llm?.listProviders || !llm.listModels) return []
+async function catalog(llm, selected) {
+  if (!llm?.listProviders || !llm.listModels) return selected ? undefined : []
   const providers = [...new Set(llm.listProviders().map(item => item?.id).filter(publicId))]
   const rows = await Promise.all(providers.map(async provider => {
     try {
       // 一家目录异常不影响其他提供方；listModels 不接收 AbortSignal。
       const models = await guarded(() => llm.listModels(provider), AbortSignal.timeout(8000), MODEL_ERROR)
       const denied = new Set(models.filter(item => item?.provider === provider && blocked(item)).map(item => item.id))
-      return models.flatMap(item => {
-        if (item?.provider !== provider || !publicId(item.id) || denied.has(item.id) || (item.inputModalities && !item.inputModalities.includes('text'))) return []
-        const model = item.id
+      const group = []
+      for (const item of models) {
+        if (item?.provider !== provider || !publicId(item.id) || denied.has(item.id) || (item.inputModalities && !item.inputModalities.includes('text'))) continue
+        const model = item.id, vision = item.inputModalities?.includes('image')
         const id = 'm_' + createHash('sha256').update(JSON.stringify([provider, model])).digest('base64url')
-        const displayHint = forDisplay && displayHintFor(model, item.name)
-        return [{ id, label: `${provider} / ${model}`, provider, model, ...(displayHint && { displayHint }),
-          ...(item.inputModalities?.includes('image') && { vision: true }) }]
-      })
-    } catch {
-      return []
-    }
+        if (selected && id !== selected) continue
+        const displayHint = !selected && displayHintFor(model, item.name)
+        group.push([id, selected ? { provider, model, vision } :
+          { id, label: `${provider} / ${model}`, ...(vision && { vision: true }), ...(displayHint && { displayHint }) }])
+      }
+      return group
+    } catch { return [] }
   }))
-  return [...new Map(rows.flat().map(row => [row.id, row])).values()]
+  const routes = new Map(rows.flat())
+  return selected ? routes.get(selected) : [...routes.values()]
 }
 
 // 只处理新生成的产品答疑。主动讨论英文术语、要求翻译或照录时，保留模型原文。
@@ -229,38 +227,35 @@ function productName(text) {
 }
 
 // 三版的 block-end 带完整块；只拼一次，不把 reasoning、usage 或 replay 变成答案。
-async function readText(stream, limit, signal, errorMessage, preview, trace, progress) {
+async function readText(stream, limit, signal, preview, trace, progress) {
   const blocks = new Map()
   let finished = false
   let size = 0, updated = 0
   for await (const chunk of stream) {
-    if (signal?.aborted) throw cancelled()
-    if (finished) throw new BotError(INCOMPLETE)
+    checkSignal(signal)
+    if (finished) incomplete()
     if (chunk.type === 'finish') {
       const kind = chunk.reason?.kind
       if (kind === 'aborted') throw cancelled()
-      if (kind === 'error') throw new BotError(errorMessage)
-      if (kind !== 'stop' && !(trace && kind === 'tool-calls')) throw new BotError(INCOMPLETE)
-      if (trace) {
-        trace.called = kind === 'tool-calls'
-        trace.replayState = chunk.replayState
-      }
+      if (kind === 'error') throw new BotError(GENERATION_ERROR)
+      if (kind !== 'stop' && !(trace && kind === 'tool-calls')) incomplete()
+      if (trace) Object.assign(trace, { called: kind === 'tool-calls', replayState: chunk.replayState })
       finished = true
       continue
     }
     if (chunk.type === 'usage') continue
     const index = chunk.index
-    if (!Number.isSafeInteger(index) || index < 0) throw new BotError(INCOMPLETE)
+    if (!Number.isSafeInteger(index) || index < 0) incomplete()
     const type = chunk.type === 'block-start' ? chunk.blockType : chunk.type === 'block-end' ? chunk.block?.type
       : chunk.type === 'text-delta' ? 'text' : chunk.type === 'reasoning-delta' ? 'reasoning'
         : chunk.type === 'tool-call-delta' ? 'tool-call' : null
-    if (type !== 'text' && type !== 'reasoning' && !(trace && type === 'tool-call')) throw new BotError(INCOMPLETE)
+    if (type !== 'text' && type !== 'reasoning' && !(trace && type === 'tool-call')) incomplete()
     let block = blocks.get(index)
     if (!block) {
-      if (blocks.size >= 128) throw new BotError(INCOMPLETE)
+      if (blocks.size >= 128) incomplete()
       block = { type, text: '', opened: chunk.type === 'block-start', closed: false }
       blocks.set(index, block)
-    } else if (block.closed || type !== block.type || chunk.type === 'block-start') throw new BotError(INCOMPLETE)
+    } else if (block.closed || type !== block.type || chunk.type === 'block-start') incomplete()
     if (type === 'reasoning') progress?.('正在思考')
     if (type === 'tool-call') progress?.('正在准备工具调用')
     if (chunk.type === 'block-start') continue
@@ -268,23 +263,20 @@ async function readText(stream, limit, signal, errorMessage, preview, trace, pro
     if (trace && block.closed) block.original = chunk.block
     if (type !== 'text') {
       // 有些适配器只发 delta；有完整块时以 block-end 为准。回放数据不进正文或预览。
-      if (trace && !block.closed) {
-        if (type === 'tool-call') {
-          const call = block.original ??= { type, arguments: '' }
-          call.id = chunk.id
-          if (chunk.name) call.name = chunk.name
-          call.arguments += chunk.argumentsDelta ?? ''
-        } else {
-          const reasoning = block.original ??= { type, text: '' }
-          reasoning.text += chunk.text
-        }
+      if (!trace || block.closed) continue
+      if (type === 'reasoning') (block.original ??= { type, text: '' }).text += chunk.text
+      else {
+        const call = block.original ??= { type, arguments: '' }
+        call.id = chunk.id
+        if (chunk.name) call.name = chunk.name
+        call.arguments += chunk.argumentsDelta ?? ''
       }
       continue
     }
     const part = block.closed ? chunk.block.text : chunk.text
-    if (typeof part !== 'string' || (block.closed && block.text && part !== block.text)) throw new BotError(INCOMPLETE)
+    if (typeof part !== 'string' || (block.closed && block.text && part !== block.text)) incomplete()
     size += part.length - (block.closed ? block.text.length : 0)
-    if (size > limit) throw new BotError(INCOMPLETE)
+    if (size > limit) incomplete()
     block.text = block.closed ? part : block.text + part
     if (size) progress?.(`正在回复 · ${size} 字`)
     // 预览只取可展示的正文，不发送推理、元数据或可能截断的敏感字符串。
@@ -296,18 +288,18 @@ async function readText(stream, limit, signal, errorMessage, preview, trace, pro
     }
   }
   const values = [...blocks.values()]
-  if (!finished || values.some(block => block.opened && !block.closed)) throw new BotError(INCOMPLETE)
+  if (!finished || values.some(block => block.opened && !block.closed)) incomplete()
   const calls = values.filter(b => b.type === 'tool-call').map(b => b.original)
   if (calls.length || trace?.called) {
     if (!trace?.called || !calls.length || calls.some(c => !c?.id || !c.name || typeof c.arguments !== 'string') ||
-        new Set(calls.map(c => c.id)).size !== calls.length) throw new BotError(INCOMPLETE)
+        new Set(calls.map(c => c.id)).size !== calls.length) incomplete()
     trace.calls = calls
     trace.content = values.map(b => b.original ?? { type: b.type, text: b.text })
     return ''
   }
   const raw = values.map(block => block.text).join('')
   const text = raw.trim()
-  if (!text || unsafe(text)) throw new BotError(INCOMPLETE)
+  if (!text || unsafe(text)) incomplete()
   if (sensitive(text)) throw new BotError(SENSITIVE)
   return raw
 }
@@ -394,21 +386,29 @@ async function sourceExcerpt(view, prompt, signal) {
         const limit = Math.min(room, 4000)
         const snippet = text.length <= limit ? text : (text.slice(0, Math.floor(limit/2)) + '…' + text.slice(-Math.ceil(limit/2))).toWellFormed()
         if (snippet !== text) truncated = true
-        recent.unshift({ role, text: snippet, seq }); room -= snippet.length
-      } else {
-        truncated = true
-        const lower = text.toLowerCase()
-        const hits = words.slice(0, 60).map(w => lower.indexOf(w)).filter(n => n >= 0)
-        if (hits.length) {
-          const at = Math.max(0, Math.min(...hits) - 280)
-          ranked.push({ role, text: text.slice(at, at + 1000).toWellFormed(), seq, score: hits.length })
-        }
+        recent.push({ role, text: snippet, seq }); room -= snippet.length
+        continue
       }
+      truncated = true
+      // 由新到旧，同分不替换已有条目；第六条已满分时无需再排。
+      const threshold = ranked[5]?.score ?? 0
+      if (threshold === words.length) continue
+      const lower = text.toLowerCase()
+      let score = 0, first = lower.length
+      for (const word of words) {
+        const pos = lower.indexOf(word)
+        if (pos >= 0) { score++; first = Math.min(first, pos) }
+      }
+      if (score <= threshold) continue
+      const at = Math.max(0, first - 280)
+      ranked.push({ score, message: { role, text: text.slice(at, at + 1000).toWellFormed(), seq } })
+      ranked.sort((a, b) => b.score - a.score)
+      if (ranked.length > 6) ranked.pop()
     }
     to = from
   }
-  const earlier = ranked.sort((a,b) => b.score - a.score).slice(0, 6).sort((a,b) => a.seq - b.seq)
-  return { truncated, messages: [...earlier, ...recent].map(({role, text, seq}) => ({role, text, seq})) }
+  const earlier = ranked.map(r => r.message).sort((a, b) => a.seq - b.seq)
+  return { truncated, messages: earlier.concat(recent.reverse()) }
 }
 
 const operationNames = {
@@ -421,7 +421,7 @@ const operationNames = {
 async function runTools(commands, trace, messages, route, signal, preview, progress) {
   // 同一提问内，提供方回放已结算的调用不能再触发一次副作用。
   const previous = new Set(messages.filter(m => m.role === 'tool').map(m => m.toolCallId))
-  if (trace.calls.some(c => previous.has(c.id))) throw new BotError(INCOMPLETE)
+  if (trace.calls.some(c => previous.has(c.id))) incomplete()
   messages.push({ id: randomUUID(), role: 'assistant', source: { kind: 'model', ...route,
     ...(trace.replayState && { replayState: trace.replayState }) }, content: trace.content })
   for (const call of trace.calls) {
@@ -455,16 +455,15 @@ async function runTools(commands, trace, messages, route, signal, preview, progr
 export function createBotModel(ctx, actions) {
   async function generate(modelId = '', signal, system, data, summary = false, attachments = [], preview, admitted, commands, progress) {
     progress?.('正在连接模型')
-    const fallback = GENERATION_ERROR
     return guarded(async () => {
       if (modelId === '') throw new BotError(DEFAULT_ERROR)
       if (typeof modelId !== 'string' || !/^m_[A-Za-z0-9_-]{43}$/.test(modelId)) throw new BotError(MODEL_ERROR)
       const llm = ctx.get('llm')
       if (typeof llm?.stream !== 'function') throw new BotError(MODEL_ERROR)
       // 包括旧配置、定时、记忆整理：每次重新核对提供方目录，不使用默认模型。
-      const selection = (await catalog(llm)).find(item => item.id === modelId)
+      const selection = await catalog(llm, modelId)
       if (!selection) throw new BotError(MODEL_ERROR)
-      if (signal?.aborted) throw cancelled()
+      checkSignal(signal)
       const images = [], files = []
       for (const file of attachments) {
         field(file.name)
@@ -478,8 +477,8 @@ export function createBotModel(ctx, actions) {
       if (images.length) {
         if (!selection.vision) throw new BotError('所选模型不支持图片。')
         const blocks = await ctx.get('attachments').admitPromptContent(images)
-        if (blocks.length !== images.length || blocks.some(b => b.type !== 'image' || !b.attachment)) throw new BotError(INCOMPLETE)
-        if (signal?.aborted) throw cancelled()
+        if (blocks.length !== images.length || blocks.some(b => b.type !== 'image' || !b.attachment)) incomplete()
+        checkSignal(signal)
         admitted?.(blocks.map(b => b.attachment))
         content.push(...blocks)
       }
@@ -491,31 +490,28 @@ export function createBotModel(ctx, actions) {
       })
       let raw
       for (;;) {
-        if (signal?.aborted) throw cancelled()
+        checkSignal(signal)
         const trace = commands && {}
         progress?.(messages.length > 1 ? '正在分析工具结果' : '已请求模型', undefined, { model: true })
         const stream = llm.stream({ ...route, system, signal, messages: [...messages], maxTokens: summary ? 8192 : 4096,
           ...(commands && { tools: commands.tools }) })
-        raw = await readText(stream, summary ? 24000 : 12000, signal, fallback, show, trace, progress)
+        raw = await readText(stream, summary ? 24000 : 12000, signal, show, trace, progress)
         if (!trace?.calls) break
         await runTools(commands, trace, messages, route, signal, preview, progress)
       }
       if (!summary && raw.includes(proposalTag)) {
-        if (!system.includes(CHAT)) throw new BotError(INCOMPLETE)
+        if (!system.includes(CHAT)) incomplete()
         return proposalFrame(raw.trim())
       }
       return project(raw).trim()
-    }, signal, fallback)
+    }, signal, GENERATION_ERROR)
   }
 
   return {
     observeAgent: (source, publish) => observeAgent(ctx, source, publish),
     handoffState: actions?.handoffState,
     async list() {
-      try {
-        return (await catalog(ctx.get('llm'), true)).map(({ id, label, vision, displayHint }) =>
-          ({ id, label, ...(vision && { vision }), ...(displayHint && { displayHint }) }))
-      }
+      try { return await catalog(ctx.get('llm')) }
       catch { return [] }
     },
     async gone(id) {
@@ -540,7 +536,7 @@ export function createBotModel(ctx, actions) {
       return 'data:' + ref.mediaType + ';base64,' + Buffer.from(data).toString('base64')
     },
     async answer({ modelId, name, soul, experience, trivia, history, prompt, scheduled, now = Date.now(), signal = new AbortController().signal, attachments, preview, admitted, session, display, targetSession, ui, progress }) {
-      if (signal?.aborted) throw cancelled()
+      checkSignal(signal)
       progress?.('正在准备上下文')
       if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4000) throw new BotError('请发送 1 至 4000 个字的有效问题。')
       const input = { name: field(name), soul: field(soul), experience: field(experience),
@@ -552,7 +548,7 @@ export function createBotModel(ctx, actions) {
       return generate(modelId, signal, system, input, false, attachments, preview, admitted, commands, progress)
     },
     async summarize({ modelId, name, experience, trivia, entries, signal }) {
-      if (signal?.aborted) throw cancelled()
+      checkSignal(signal)
       const prior = { experience: field(experience), trivia: field(trivia) }
       const data = { name: field(name), ...prior, entries: conversation(entries, true) }
       const text = await generate(modelId, signal, SUMMARY, data, true)

@@ -5,6 +5,34 @@ export { automationDefaults, initialAutomation, createProgress, isAstra, isNeon,
 const routeOf = value => value?.provider && value?.model ? { provider: value.provider, model: value.model } : undefined
 const sameRoute = (a, b) => a?.provider === b?.provider && a?.model === b?.model
 
+// 每个宿主按提供方合并在途查询，切换适配器立即清空。仅缓存本机目录中的显示名。
+export function createModelNames(ctx) {
+  const catalogs = new Map()
+  async function load(llm, provider) {
+    let timer
+    try {
+      const rows = await Promise.race([
+        Promise.resolve().then(() => llm.listModels(provider)), new Promise(resolve => { timer = setTimeout(resolve, 1800) }),
+      ])
+      const names = new Map()
+      for (const row of rows ?? []) if (row.provider === provider) names.set(row.id, row.name)
+      return names
+    } catch { return new Map() } finally { clearTimeout(timer) }
+  }
+  async function matchesDisplayName(route, matches) {
+    if (!route?.provider || !route.model) return false
+    const { provider, model } = route, llm = ctx.get?.('llm')
+    if (typeof llm?.listModels !== 'function') return false
+    let hit = catalogs.get(provider)
+    if (!hit || hit.until < Date.now()) {
+      hit = { until: Date.now() + 60000, promise: load(llm, provider) }
+      catalogs.set(provider, hit)
+    }
+    return matches((await hit.promise).get(model))
+  }
+  return { matchesDisplayName, resetModelNames: () => catalogs.clear() }
+}
+
 // ID 优先，其次同提供方目录；私有别名不在目录时才查精确路由。各功能各自提供匹配条件。
 export async function matchesModel(llm, sessions, { provider, model, signal }, matches) {
   if (matches(model)) return true
@@ -187,7 +215,7 @@ export function installResume(ctx, sessions, controls, settings, resume) {
     signal.throwIfAborted()
     if (state.segment) outgoing.set(session, { ...route, segment: state.segment })
     if (!valid()) return next()
-    const pending = sessions.staleNotice ? messages.filter(m => !sessions.staleNotice(m)) : messages
+    const pending = messages.length && sessions.staleNotice ? messages.filter(m => !sessions.staleNotice(m)) : messages
     const engine = compactionFor(ctx, agent)
     if (!compatible(engine)) {
       report({ steps: state.steps, tokens: contextTokens(ctx, session, pending) }, 'error', '当前会话预设没有兼容的压缩引擎')

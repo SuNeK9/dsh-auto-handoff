@@ -1,8 +1,8 @@
-import { createResumeState, installResume, resumeLines, matchesModel } from './resume.js'
+import { createModelNames, createResumeState, installResume, resumeLines, matchesModel } from './resume.js'
 import { createProgress, isAstra, automationDefaults, initialAutomation, resumeModels } from './core.js'
 import { installChildDeletion } from './delete.js'
 import { installSidebar } from './sidebar.js'
-import { createModelNames, installAstraImages } from './images.js'
+import { installAstraImages } from './images.js'
 import { installUpdater } from './updater.js'
 
 export const name = 'local-auto-resume'

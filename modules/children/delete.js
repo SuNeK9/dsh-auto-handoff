@@ -1,5 +1,6 @@
 import { basename, dirname, join, resolve } from 'node:path'
 import { lstat, readdir, realpath, unlink } from 'node:fs/promises'
+import { wrapMethod as wrap } from '../resume/resume.js'
 
 export const generation = /^session(?:\.v[1-9]\d*)?\.jsonl(?:\.zstd)?$/
 const bound = (registry, id) => registry.list().filter(w => w.sessionIds.includes(id))
@@ -11,8 +12,10 @@ export async function releaseLocal(ctx, id) {
   if (!agent) return
   const effects = agent.loopCtx?.fiber?._disposables
   const label = `agentLoop.scope(${id})`
-  const dispose = Array.from(effects ?? []).find(fn => fn[Symbol.for('cordis.effect')]?.label === label)
-  if (dispose) await dispose()
+  for (const fn of effects ?? []) if (fn[Symbol.for('cordis.effect')]?.label === label) {
+    await fn()
+    break
+  }
 }
 
 export async function localLog(p, id, allowMissing = false) {
@@ -87,20 +90,7 @@ function service(ctx, key) {
   return value || (key === 'sessionPersistence' || key === 'workspaceRegistry' ? ctx[key] : undefined)
 }
 
-// 保留 Cordis 的原始 this、服务生命周期及可释放的 Session 观察租约。
-export function wrap(obj, key, factory, dispose) {
-  if (typeof obj?.[key] !== 'function') return
-  const descriptor = Object.getOwnPropertyDescriptor(obj, key)
-  let proto = obj, method = descriptor
-  while (!method && (proto = Object.getPrototypeOf(proto))) method = Object.getOwnPropertyDescriptor(proto, key)
-  const value = factory(method.value)
-  Object.defineProperty(obj, key, { configurable: true, writable: true, value })
-  dispose.push(() => {
-    if (Object.getOwnPropertyDescriptor(obj, key)?.value !== value) return
-    if (descriptor) Object.defineProperty(obj, key, descriptor)
-    else delete obj[key]
-  })
-}
+export { wrap }
 
 export function bindCatalog(ctx, hook, headerOf, project) {
   const query = service(ctx, 'sessionQuery'), manager = service(ctx, 'subagents')?.manager

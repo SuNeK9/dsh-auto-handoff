@@ -1,43 +1,46 @@
 import { readFile } from 'node:fs/promises'
-import { createBotService, BotServiceError } from './service.js'
+import { createBotService, BotServiceError, queue } from './service.js'
 import { createBotModel } from './model.js'
 import { diyModels, startDiy } from './actions.js'
 
 const json = (body, status = 200) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
+const fail = (error, status) => json({ error }, status)
+const tooLarge = () => fail('请求过大。', 413)
+const decoder = new TextDecoder('utf-8', { fatal: true })
 const maxBytes = 9 * 1024 * 1024
 
 // 使用 DSH 的 owner-only 路由。只允许管家自身的指令，不转发任意宿主命令。
 export function botEndpoint(service, defaultAvatar, ctx) {
   return async request => {
     if (request.method !== 'POST' || !/^application\/json(?:;|$)/i.test(request.headers.get('content-type') ?? '')) {
-      return json({ error: '仅支持 JSON POST。' }, 415)
+      return fail('仅支持 JSON POST。', 415)
     }
-    if (!service) return json({ error: '管家存储未就绪，请检查插件后重启。' }, 503)
+    if (!service) return fail('管家存储未就绪，请检查插件后重启。', 503)
     let data
     try {
-      if (Number(request.headers.get('content-length')) > maxBytes) return json({ error: '请求过大。' }, 413)
+      if (Number(request.headers.get('content-length')) > maxBytes) return tooLarge()
       const bytes = await request.arrayBuffer()
-      if (bytes.byteLength > maxBytes) return json({ error: '请求过大。' }, 413)
-      data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
-      if (bytes.byteLength > 256 * 1024 && !(data?.action === 'ask' && data.attachments?.length)) return json({ error: '请求过大。' }, 413)
-    } catch { return json({ error: '请求内容无效。' }, 400) }
+      if (bytes.byteLength > maxBytes) return tooLarge()
+      data = JSON.parse(decoder.decode(bytes))
+      if (bytes.byteLength > 256 * 1024 && !(data?.action === 'ask' && data.attachments?.length)) return tooLarge()
+    } catch { return fail('请求内容无效。', 400) }
     try {
       if (data?.action === 'diyModels') return json(await diyModels(ctx))
       if (data?.action === 'diyStart') return json(await startDiy(ctx, data))
       const result = await service.run(data)
       return json(data.action === 'badge' ? { ...result, defaultAvatar } : result)
     } catch (error) {
-      if (data?.action === 'diyModels') return json({ error: '无法读取 DSH 会话模型，请重新加载。' }, 503)
-      if (data?.action === 'diyStart') return json({ error: error.message || '无法开启 DIY 会话。' }, 409)
-      if (error instanceof BotServiceError) return json({ error: error.message }, 409)
-      return json({ error: '管家服务暂不可用。' }, 503)
+      if (data?.action === 'diyModels') return fail('无法读取 DSH 会话模型，请重新加载。', 503)
+      if (data?.action === 'diyStart') return fail(error.message || '无法开启 DIY 会话。', 409)
+      if (error instanceof BotServiceError) return fail(error.message, 409)
+      return fail('管家服务暂不可用。', 503)
     }
   }
 }
 
 export async function installBot(ctx, enabled = () => true, actions) {
   let service, unit, defaultAvatar, disposed = false
-  let tail = Promise.resolve()
+  const serial = queue()
   const active = () => !disposed && enabled()
   async function stop() {
     const old = service, db = unit
@@ -66,15 +69,11 @@ export async function installBot(ctx, enabled = () => true, actions) {
       throw new Error('管家启动失败，请检查管家存储与插件目录。')
     }
   }
-  function sync() {
-    const result = tail.then(change)
-    tail = result.catch(() => {})
-    return result
-  }
+  const sync = () => serial(change)
   ctx.effect(() => () => { disposed = true; return sync() })
   ctx.effect(() => ctx.connection.fetch.register({
     path: '/api/mon-butler', methods: ['POST'], requestBody: 'buffered',
-    fetch: request => active() ? botEndpoint(service, defaultAvatar, ctx)(request) : json({ error: '管家已关闭，请先在「老Mon 模块」中开启。' }, 409),
+    fetch: request => active() ? botEndpoint(service, defaultAvatar, ctx)(request) : fail('管家已关闭，请先在「老Mon 模块」中开启。', 409),
   }), 'local-auto-handoff: bot')
   try { await sync() }
   catch { console.error('[老Mon] 无法初始化管家，请检查管家存储与插件目录。') }

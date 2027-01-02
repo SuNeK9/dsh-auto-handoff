@@ -109,8 +109,12 @@ export function installOwnership(ctx, relay, minimumTurns, transfers = {}) {
       const link = owners.get(row.id)
       return !link || row.createdAt !== link.createdAt || !link.parents.includes(header.id)
     })
-    for (const row of own?.values() ?? []) {
-      if (visible(row) && row.parentAt === header.createdAt && owners.get(row.id) === row && !keep.some(r => r.id === row.id)) keep.push(entry(row))
+    if (!own?.size && keep.length === rows.length) return snap
+    if (own?.size) {
+      const ids = new Set(keep.map(row => row.id))
+      for (const row of own.values()) {
+        if (visible(row) && row.parentAt === header.createdAt && owners.get(row.id) === row && !ids.has(row.id)) keep.push(entry(row))
+      }
     }
     const links = own && moved(header)
     if (!links?.length && keep.length === rows.length && keep.every((r, i) => r === rows[i])) return snap
@@ -185,8 +189,9 @@ export function installOwnership(ctx, relay, minimumTurns, transfers = {}) {
         return finished(view.projections?.values, await observedStats(view), turns, steps)
       } finally { view[Symbol.dispose]?.() }
     }))
-    const children = rows.filter((row, i) => !keep[i] || manager?.resident.has(row.id) ||
-      [...manager?.resident.values() ?? []].some(a => a.root === parent && a.ancestors?.[1] === row.id))
+    const active = new Set()
+    for (const a of manager?.resident.values() ?? []) if (a.root === parent) active.add(a.ancestors?.[1])
+    const children = rows.filter((row, i) => !keep[i] || manager?.resident.has(row.id) || active.has(row.id))
       .map(row => ({ ...entry(row), parents: [...(owners.get(row.id)?.parents ?? []), source.id] }))
     if (children.length && !manager?.resident) throw Error('当前宿主缺少可移交的子代理运行时')
     return { targetAt: target.header.createdAt, children }

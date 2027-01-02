@@ -143,9 +143,9 @@ export function endpoint(ctx, sessions, relay, reservations, shortfall = createS
         if (mode !== 'resume') return { autoEligible }
         const agent = ctx.agents?.get(sessionId)
         const resumeAvailable = !!agent && agent.session === session && !!sessions.resumeReady?.(agent)
-        const resumeEligible = resuming && resumeAvailable && selected()
-        return { autoEligible, resuming, resumeAvailable, resumeEligible,
-          ...(action === 'status' && resuming && selected() && session.eventAt && { resumeProgress: sessions.resumeProgress?.(session) }) }
+        const current = resuming && selected()
+        return { autoEligible, resuming, resumeAvailable, resumeEligible: current && resumeAvailable,
+          ...(action === 'status' && current && session.eventAt && { resumeProgress: sessions.resumeProgress?.(session) }) }
       }
       if (action === 'setAuto') {
         // 未携带模式的旧客户端只能写交接开关，避免跨窗口切模式时改错偏好。

@@ -139,7 +139,9 @@ function audit(events, owner, node, nodes) {
   for (const task of tasks.values()) {
     if (task.status === 'in_progress' && task.ownerId && task.ownerId !== owner) deny('团队仍有未结清的旧分工，请先核实停写')
   }
-  if ([...registered.values(), ...workflows.values()].some(v => v !== null)) wait('等待后台作业结算', owner)
+  for (const table of [registered, workflows]) {
+    for (const value of table.values()) if (value !== null) wait('等待后台作业结算', owner)
+  }
 }
 
 function activeSubagent(ctx, row) {

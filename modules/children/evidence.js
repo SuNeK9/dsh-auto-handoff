@@ -123,14 +123,18 @@ export function checkTree(ctx, source, runs, ended, descendants = [], residents)
   const runtime = service(ctx, 'subagents')
   if (!runtime) return uncertain
   const rows = catalog(ctx, source)
-  const known = new Set([source.id, ...descendants, ...rows.map(r => r.id)])
-  const children = [...ctx.sessions.list(), ...ctx.agents.list().map(a => a.session)]
-  // 目录只列直系；带祖先链的活实例和原生生命周期补充已释放的中间父。
-  const edges = children.filter(s => s.header.origin === 'subagent').map(s => [s.id, s.header.parentSession])
-  for (const run of runs.values()) edges.push([run.info.id, run.info.parentSessionId ?? run.session?.header.parentSession])
-  for (const node of known) for (const [child, parentId] of edges) {
-    if (parentId === node && child !== source.id) known.add(child)
+  const known = new Set(descendants), edges = new Map(), children = [...ctx.sessions.list()]
+  known.add(source.id)
+  for (const row of rows) known.add(row.id)
+  for (const agent of ctx.agents.list()) children.push(agent.session)
+  // 目录只列直系。按父编号合并驻留边与生命周期边，每条边只访问一次。
+  function link(parentId, child) {
+    if (!edges.has(parentId)) edges.set(parentId, [])
+    edges.get(parentId).push(child)
   }
+  for (const s of children) if (s.header.origin === 'subagent') link(s.header.parentSession, s.id)
+  for (const run of runs.values()) link(run.info.parentSessionId ?? run.session?.header.parentSession, run.info.id)
+  for (const node of known) for (const child of edges.get(node) ?? []) known.add(child)
   for (const run of runs.values()) {
     if (known.has(run.info.id) || (!run.info.local && !run.info.parentSessionId && !run.catalogParent)) return busy
   }

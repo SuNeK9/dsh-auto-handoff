@@ -82,7 +82,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState(''), [busy, setBusy] = React.useState(false);
       const key = row => JSON.stringify([row.provider, row.model]);
       const valid = n => Number.isSafeInteger(n) && n > 0;
-      const selected = choices?.some(row => key(row) === key(draft));
+      const selected = choices?.some(row => row.provider === draft.provider && row.model === draft.model);
       const problem = error || (!valid(draft.tokenLimit) || !valid(draft.stepLimit) ? '上下文和续接轮数须填写正整数。'
         : !available ? '当前预设暂未提供续接服务。' : choices?.length === 0 ? '暂无可用的压缩模型。可先跳过，配置模型后再到设置里选择。' : '');
       const canSave = !busy && selected && available && valid(draft.tokenLimit) && valid(draft.stepLimit);
@@ -140,6 +140,12 @@ window.__ModuleLoader__.load({
       const p = snapshot?.projectionsBySession?.[id];
       if (p?.error || p?.state === 'error') return;
       return p?.values?.monActivity ?? snapshot?.byId?.[id]?.projectionValues?.monActivity;
+    }
+
+    function sameFields(a, b, skip) {
+      for (const k in a) if (k !== skip && a[k] !== b[k]) return false;
+      for (const k in b) if (!(k in a)) return false;
+      return true;
     }
 
     const switchSettle = 64;
@@ -271,6 +277,7 @@ window.__ModuleLoader__.load({
         });
       } catch { textures[kind] = null; return null; }
     }
+    const reduced = ':root[data-mon-reduced-motion]', autoButton = '.dsh-auto-handoff button.ah-auto';
     const glowStyle = `
       .mon-window-glow { position:fixed; inset:0; z-index:2147483647; pointer-events:none; isolation:isolate; overflow:clip; ${frameShape} }
       .mon-window-pulse { position:absolute; inset:0; border-radius:inherit; corner-shape:inherit; pointer-events:none;
@@ -299,9 +306,9 @@ window.__ModuleLoader__.load({
       .mon-window-glow > .mon-comet-tail:nth-of-type(3n)::before { transform:scaleY(-1); }
       .mon-window-glow > .mon-comet-head::before { inset:-11px -7px -11px -15px;
         background:var(--ah-mist,radial-gradient(ellipse 17% 32% at 81.25% 50%,var(--ah-head,#abffdc,#11f29da8) 50%,transparent)) right center / 200% 100% no-repeat; }
-      :root[data-mon-reduced-motion] .mon-bit-edge::before { animation-duration:7.2s; }
-      :root[data-mon-reduced-motion] .mon-bit-edge > b { animation-duration:4.6s; }
-      :root[data-mon-reduced-motion] .mon-bit-edge::after { animation-duration:3.36s; }
+      ${reduced} .mon-bit-edge::before { animation-duration:7.2s; }
+      ${reduced} .mon-bit-edge > b { animation-duration:4.6s; }
+      ${reduced} .mon-bit-edge::after { animation-duration:3.36s; }
       @media (forced-colors:active) {
         .mon-window-glow[data-early] > :is(i,.mon-bit-edge) { display:none; }
         .mon-window-glow:not([data-early]), .mon-window-glow[data-early] .mon-window-pulse { display:none; }
@@ -368,21 +375,21 @@ window.__ModuleLoader__.load({
       @keyframes mon-glint { 0%,42%,100% { opacity:0; } 14% { opacity:calc(var(--ah-peak) * .38); }
         21% { opacity:0; } 27% { opacity:calc(var(--ah-peak) * .2); } }
       @keyframes mon-echo { from { opacity:var(--ah-peak); } to { opacity:0; } }
-      :root[data-mon-reduced-motion] .mon-light-map { --ah-period:4s; }
-      :root[data-mon-reduced-motion] .mon-light-map[data-frame=blue]::after { animation-duration:6.8s; }
-      :root[data-mon-reduced-motion] .mon-light-map > .mon-ref-bits { animation-duration:7.2s; }
-      .dsh-auto-handoff button.ah-auto { --ah-fill:#c32e42;
+      ${reduced} .mon-light-map { --ah-period:4s; }
+      ${reduced} .mon-light-map[data-frame=blue]::after { animation-duration:6.8s; }
+      ${reduced} .mon-light-map > .mon-ref-bits { animation-duration:7.2s; }
+      ${autoButton} { --ah-fill:#c32e42;
         position:relative; isolation:isolate; color:#fff; font-weight:600; padding-inline:10px;
         border-color:transparent; background:var(--ah-fill); background-clip:border-box;
         box-shadow:inset 0 1px 0 #ffffff3d,inset 0 -2px 3px #0002,0 2px 5px #0002;
         transition:background-color .29s ease, filter .18s, transform .32s cubic-bezier(.2,1.6,.4,1); }
-      .dsh-auto-handoff button.ah-auto[aria-pressed=true] { --ah-fill:#087b50; }
+      ${autoButton}[aria-pressed=true] { --ah-fill:#087b50; }
       .dsh-auto-handoff[data-unconfirmed] { --ah-glow:#8491a0; }
       .dsh-auto-handoff[data-unconfirmed] button.ah-auto { --ah-fill:#586576; }
-      .dsh-auto-handoff button.ah-auto[aria-busy=true] { cursor:progress; }
+      ${autoButton}[aria-busy=true] { cursor:progress; }
       .dsh-auto-handoff[data-resume] button.ah-auto[aria-busy=true] .ah-sheen { box-shadow:inset 0 -3px 0 #fff9; }
       /* 两道宽度和强度不同的高光从文字下方穿过，轮询不重启动画。 */
-      .dsh-auto-handoff .ah-sheen, .dsh-auto-handoff button.ah-auto::after {
+      .dsh-auto-handoff .ah-sheen, ${autoButton}::after {
         content:''; position:absolute; pointer-events:none; z-index:-1; inset:-1px; border-radius:inherit; }
       .dsh-auto-handoff .ah-sheen { overflow:clip; }
       .dsh-auto-handoff .ah-sheen::before {
@@ -390,19 +397,19 @@ window.__ModuleLoader__.load({
         background:var(--ah-sheen,linear-gradient(114deg,transparent 31%,#ffffff08 36%,#ffffff35 43%,#ffffff72 46%,
           #ffffff0b 49%,transparent 50%,#ffffff40 53%,transparent 58%)) center / 100% 100% no-repeat;
         animation:mon-sheen var(--ah-period) cubic-bezier(.32,0,.28,1) infinite; }
-      .dsh-auto-handoff button.ah-auto::after { border:1px solid #ffffff6b; opacity:.38;
+      ${autoButton}::after { border:1px solid #ffffff6b; opacity:.38;
         box-shadow:0 0 0 1px var(--ah-glow),0 0 12px 1px var(--ah-glow);
         animation:mon-breathe var(--ah-period) linear infinite; }
-      .dsh-auto-handoff button.ah-auto[aria-pressed=false] .ah-sheen { opacity:.64; }
-      .dsh-auto-handoff button.ah-auto[aria-pressed=false]::after { --ah-peak:.32; }
-      :root[data-mon-reduced-motion] .dsh-auto-handoff[data-auto] { --ah-period:4s; }
-      .dsh-auto-handoff button.ah-auto:hover:not(:disabled) { background:var(--ah-fill); filter:brightness(1.1); transform:translateY(-1.5px) scale(1.035); }
-      .dsh-auto-handoff button.ah-auto:active:not(:disabled) { transform:translateY(1px) scale(.9,.84); transition-duration:.075s; }
-      .dsh-auto-handoff button.ah-auto:disabled { opacity:1; cursor:progress; }
-      .dsh-auto-handoff button.ah-auto.ah-legacy:disabled { cursor:not-allowed; }
-      .dsh-auto-handoff button.ah-auto.ah-ack { animation:mon-spring .62s cubic-bezier(.22,.68,.3,1); }
+      ${autoButton}[aria-pressed=false] .ah-sheen { opacity:.64; }
+      ${autoButton}[aria-pressed=false]::after { --ah-peak:.32; }
+      ${reduced} .dsh-auto-handoff[data-auto] { --ah-period:4s; }
+      ${autoButton}:hover:not(:disabled) { background:var(--ah-fill); filter:brightness(1.1); transform:translateY(-1.5px) scale(1.035); }
+      ${autoButton}:active:not(:disabled) { transform:translateY(1px) scale(.9,.84); transition-duration:.075s; }
+      ${autoButton}:disabled { opacity:1; cursor:progress; }
+      ${autoButton}.ah-legacy:disabled { cursor:not-allowed; }
+      ${autoButton}.ah-ack { animation:mon-spring .62s cubic-bezier(.22,.68,.3,1); }
       /* 确认波纹临时覆盖边光，不延迟或重启两颗按钮共用的呼吸周期。 */
-      .dsh-auto-handoff button.ah-auto.ah-ack::after { animation:mon-breathe var(--ah-period) linear infinite,mon-wave .68s ease-out; }
+      ${autoButton}.ah-ack::after { animation:mon-breathe var(--ah-period) linear infinite,mon-wave .68s ease-out; }
       @keyframes mon-sheen {
         0% { transform:translateX(calc(-210% / 3.1)); } 52%,100% { transform:translateX(0); }
       }
@@ -416,21 +423,21 @@ window.__ModuleLoader__.load({
         0% { inset:0; opacity:.95; box-shadow:0 0 0 2px var(--ah-glow); }
         100% { inset:-9px; border-radius:14px; opacity:0; box-shadow:0 0 12px 1px var(--ah-glow); }
       }
-      :root[data-mon-reduced-motion] .dsh-auto-handoff button.ah-auto:hover:not(:disabled) { transform:none; }
-      :root[data-mon-reduced-motion] .dsh-auto-handoff button.ah-auto:active:not(:disabled) { transform:scale(.96); }
-      :root[data-mon-reduced-motion] .dsh-auto-handoff button.ah-auto.ah-ack { animation-name:mon-soft-press; }
+      ${reduced} ${autoButton}:hover:not(:disabled) { transform:none; }
+      ${reduced} ${autoButton}:active:not(:disabled) { transform:scale(.96); }
+      ${reduced} ${autoButton}.ah-ack { animation-name:mon-soft-press; }
       @keyframes mon-soft-press {
         0% { transform:scale(.94); } 34% { transform:scale(1.035); }
         64% { transform:scale(.994); } 100% { transform:scale(1); }
       }
       @media (forced-colors: active) {
-        .dsh-auto-handoff button.ah-auto, .dsh-auto-handoff .ah-sheen::before,
-        .dsh-auto-handoff button.ah-auto::after { transition:none !important; animation:none !important; transform:none !important; }
-        .dsh-auto-handoff .ah-sheen::before, .dsh-auto-handoff button.ah-auto::after { content:none; }
+        ${autoButton}, .dsh-auto-handoff .ah-sheen::before,
+        ${autoButton}::after { transition:none !important; animation:none !important; transform:none !important; }
+        .dsh-auto-handoff .ah-sheen::before, ${autoButton}::after { content:none; }
       }
       @media (forced-colors: active) {
-        .dsh-auto-handoff button.ah-auto { border:1px solid ButtonText; }
-        .dsh-auto-handoff button.ah-auto[aria-pressed=true] { outline:2px solid Highlight; }
+        ${autoButton} { border:1px solid ButtonText; }
+        ${autoButton}[aria-pressed=true] { outline:2px solid Highlight; }
       }
       .dsh-auto-handoff progress { width:24px; height:4px; accent-color:var(--dsw-alias-brand-primary); }
       .dsh-auto-handoff [role=alert] { max-width:min(20em, 100%); overflow:hidden; white-space:nowrap;
@@ -503,13 +510,17 @@ window.__ModuleLoader__.load({
     }
 
     let glowClock;
+    const cometFrames = new Map();
+    function rescale(start, rate, next) {
+      const now = document.timeline.currentTime ?? performance.now();
+      return now - (now - start) * rate / next;
+    }
     function clock() {
       if (glowClock) return glowClock;
       function changeRate() {
-        const now = document.timeline.currentTime ?? performance.now();
         const rate = motion.getSnapshot() ? .5 : 1;
         // 变速前后累计走过的动画时间相同，已卸载的流星也不例外。
-        glowClock.start = now - (now - glowClock.start) * glowClock.rate / rate;
+        glowClock.start = rescale(glowClock.start, glowClock.rate, rate);
         glowClock.rate = rate;
         glowFrame?.align();
         document.querySelectorAll('.dsh-auto-handoff[data-auto]').forEach(alignButtons);
@@ -519,11 +530,14 @@ window.__ModuleLoader__.load({
       glowClock = { start: 0, rate, orbitStart: 0, orbitRate: rate, dispose: motion.subscribe(changeRate) };
       return glowClock;
     }
-    function disposeGlow() {
-      for (const map of reflectionMaps) map.remove();
-      clearTimeout(glowRemoveTimer);
+    function cancelMount() {
       if (glowMount != null) cancelAnimationFrame(glowMount);
       glowMount = undefined;
+    }
+    function disposeGlow() {
+      for (const map of reflectionMaps.values()) map.remove();
+      clearTimeout(glowRemoveTimer);
+      cancelMount();
       glowFrame?.remove();
       glowFrame = undefined;
       glowClients.clear();
@@ -552,13 +566,11 @@ window.__ModuleLoader__.load({
 
     // 挂在当前文档，避开输入框祖先的 transform、滚动裁剪和层叠上下文。
     function mountGlow() {
-      const frame = document.createElement('div'), pulse = document.createElement('div');
+      const frame = rowElement('div', 'mon-window-glow'), pulse = rowElement('div', 'mon-window-pulse');
       frame.style.opacity = '0';
-      frame.setAttribute('aria-hidden', 'true'); frame.className = 'mon-window-glow';
-      pulse.className = 'mon-window-pulse';
+      frame.setAttribute('aria-hidden', 'true');
       // 样式与动画由窗口单例持有，插槽短暂卸载不会让时间轴归零。
-      const sheet = document.createElement('style');
-      sheet.textContent = glowStyle;
+      const sheet = rowElement('style', '', glowStyle);
       frame.append(sheet, pulse);
       document.body.append(frame);
       // 首次解析 inset 轨道前确保承载层已有尺寸，避免首帧按零长路径采样。
@@ -575,8 +587,7 @@ window.__ModuleLoader__.load({
         if (early) {
           for (let i = 0; i < 3; i++) frame.style.setProperty(`--ah-bits-${i}`, lightTexture(`bits-${i}`) || 'none');
           for (const edge of ['top', 'right', 'bottom', 'left']) {
-            const strip = document.createElement('div');
-            strip.className = 'mon-bit-edge';
+            const strip = rowElement('div', 'mon-bit-edge');
             strip.dataset.edge = edge;
             strip.append(document.createElement('b'));
             frame.append(strip);
@@ -594,27 +605,30 @@ window.__ModuleLoader__.load({
       }
       // 每片雾都参与实际绘制并沿同一闭合轨道走固定像素差，转角自然弯曲。
       function orbit(back, fringe = 0) {
-        const point = document.createElement('i');
-        point.className = back ? 'mon-comet-tail' : 'mon-comet-head';
+        const point = rowElement('i', back ? 'mon-comet-tail' : 'mon-comet-head');
         // 越远越细、越淡。两条近端细焰在亮芯两侧散开，不延伸到前锋之外。
         const strength = (1 - back / 120) ** 1.12;
-        const thickness = fringe ? .34 : back ? .2 + .86 * strength : 1;
-        const phase = back * .09 + fringe * .5;
-        const sway = fringe ? 1 : .2 + .8 * Math.sin(back * Math.PI / 140);
-        // 中段舒展更明显，头尾保持稳定。厚度波与横摆错频，沿尾迹连续传递。
-        const billow = .1 + .16 * Math.sin(back * Math.PI / 120);
         point.style.opacity = String(fringe ? .52 : back ? .09 + .87 * strength : 1);
         frame.append(point);
-        const transform = Array.from({ length: 33 }, (_, i) => {
-          const t = i * Math.PI / 16;
-          const swell = Math.sin(3 * t - phase), roll = Math.cos(3 * t + phase);
-          const x = (fringe ? 1.13 : 1) - .035 * swell;
-          const y = thickness * (1 + (back ? billow * Math.sin(5 * t - phase) + .08 * roll : .04 * swell));
-          const drift = fringe + sway * Math.sin(4 * t - phase);
-          // 顺着相邻切片横向位移的斜率弯曲，避免中脊在圆角处断开。
-          const bend = 5 * sway * Math.cos(4 * t - phase) - 3 * fringe;
-          return `translateY(${drift}px) skewY(${bend}deg) scale(${x},${y})`;
-        });
+        let transform = cometFrames.get(back);
+        if (!transform) {
+          const thickness = fringe ? .34 : back ? .2 + .86 * strength : 1;
+          const phase = back * .09 + fringe * .5;
+          const sway = fringe ? 1 : .2 + .8 * Math.sin(back * Math.PI / 140);
+          // 中段舒展更明显，头尾保持稳定。厚度波与横摆错频，沿尾迹连续传递。
+          const billow = .1 + .16 * Math.sin(back * Math.PI / 120);
+          transform = Array.from({ length: 33 }, (_, i) => {
+            const t = i * Math.PI / 16;
+            const swell = Math.sin(3 * t - phase), roll = Math.cos(3 * t + phase);
+            const x = (fringe ? 1.13 : 1) - .035 * swell;
+            const y = thickness * (1 + (back ? billow * Math.sin(5 * t - phase) + .08 * roll : .04 * swell));
+            const drift = fringe + sway * Math.sin(4 * t - phase);
+            // 顺着相邻切片横向位移的斜率弯曲，避免中脊在圆角处断开。
+            const bend = 5 * sway * Math.cos(4 * t - phase) - 3 * fringe;
+            return `translateY(${drift}px) skewY(${bend}deg) scale(${x},${y})`;
+          });
+          cometFrames.set(back, transform);
+        }
         effects.push(point.animate({ offsetDistance: [`calc(0% - ${back}px)`, `calc(100% - ${back}px)`], transform }, {
           duration: 4200, iterations: Infinity, easing: 'linear',
         }));
@@ -624,22 +638,19 @@ window.__ModuleLoader__.load({
       orbit(17, 3);
       orbit(0);
       // 始终以同一个绝对起点播放，不能用 play() 从各自挂载时刻开始。
-      function alignPulse() {
-        breathing.playbackRate = early ? 1 : clock().rate;
-        breathing.startTime = early ? 0 : clock().start;
-      }
       function align() {
         const timeline = clock();
         // 绿框慢行 8.4 秒/圈，红框仍为 3.36 秒/圈；减少动态再减半。头尾和倒影共用同一相位。
         const rate = timeline.rate * (early ? 1.25 : .5);
         if (timeline.orbitRate !== rate) {
-          const now = document.timeline.currentTime ?? performance.now();
-          timeline.orbitStart = now - (now - timeline.orbitStart) * timeline.orbitRate / rate;
+          timeline.orbitStart = rescale(timeline.orbitStart, timeline.orbitRate, rate);
           timeline.orbitRate = rate;
         }
-        for (const a of effects) {
-          if (a === breathing) alignPulse();
-          else { a.playbackRate = rate; a.startTime = timeline.orbitStart; }
+        breathing.playbackRate = early ? 1 : timeline.rate;
+        breathing.startTime = early ? 0 : timeline.start;
+        for (const a of effects) if (a !== breathing) {
+          a.playbackRate = rate;
+          a.startTime = timeline.orbitStart;
         }
       }
       align();
@@ -678,6 +689,7 @@ window.__ModuleLoader__.load({
       glowClients.add(client);
       function showFrame() {
         glowMount = undefined;
+        clock().primed = true;
         if (!glowFrame?.frame.isConnected) {
           glowFrame?.remove();
           glowFrame = mountGlow();
@@ -692,52 +704,50 @@ window.__ModuleLoader__.load({
       else if (glowMount == null) glowMount = requestAnimationFrame(() => {
         // 此时续接按钮已经就绪，分帧准备纹理，不在挂载全窗层的同时编码。
         lightTexture(earlyGlow() ? 'mist-red' : 'mist');
-        glowMount = requestAnimationFrame(() => {
-          clock().primed = true;
-          showFrame();
-        });
+        glowMount = requestAnimationFrame(showFrame);
       });
       return () => {
         if (!glowClients.delete(client)) return;
         refreshReflections();
-        if (glowClients.size) {
-          glowFrame?.setEarly(earlyGlow());
-          return;
-        }
-        if (glowMount != null) cancelAnimationFrame(glowMount);
-        glowMount = undefined;
+        if (glowClients.size) return glowFrame?.setEarly(earlyGlow());
+        cancelMount();
         if (!glowFrame) return;
         // 同一轮的严格模式重挂或会话切换不重复触发渐显。
         queueMicrotask(() => { if (!glowClients.size) glowFrame?.show(false); });
         function releaseFrame() {
           if (glowClients.size || !glowFrame) return;
           const remaining = paintAfter + switchSettle - performance.now();
-          if (remaining > 0) {
-            glowRemoveTimer = setTimeout(releaseFrame, Math.ceil(remaining));
-            return;
+          if (remaining > 0) glowRemoveTimer = setTimeout(releaseFrame, Math.ceil(remaining));
+          else {
+            glowFrame.remove();
+            glowFrame = undefined;
           }
-          glowFrame.remove();
-          glowFrame = undefined;
         }
         glowRemoveTimer = setTimeout(releaseFrame, 240);
       };
     }
 
     // 只量输入区的控件和已亮起的会话行。位置、颜色变化时重算，呼吸和移动交给合成动画。
-    const reflectionMaps = new Set(), litRows = new Set();
-    function refreshReflections() { for (const map of reflectionMaps) map.schedule(); }
-    function lightBox(node, css = getComputedStyle(node)) {
+    const reflectionMaps = new Map(), litRows = new Set();
+    function refreshReflections() { for (const map of reflectionMaps.values()) map.schedule(); }
+    function lightBox(node, css) {
       const r = node.getBoundingClientRect();
       if (!r.width || !r.height || r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) return;
+      css ??= getComputedStyle(node);
       if (css.visibility !== 'visible' || css.display === 'none') return;
       return { node, r, color: css.color, position: css.position, x: r.left + r.width / 2, y: r.top + r.height / 2 };
     }
+    function distance(a, b) {
+      return Math.hypot(Math.max(0, a.left - b.right, b.left - a.right), Math.max(0, a.top - b.bottom, b.top - a.bottom));
+    }
     function incidence(target, source) {
       const a = target.r, b = source.r;
-      const gap = Math.hypot(Math.max(0, a.left - b.right, b.left - a.right), Math.max(0, a.top - b.bottom, b.top - a.bottom));
       const dx = (source.x - target.x) / (a.width + b.width), dy = (source.y - target.y) / (a.height + b.height);
       const edge = Math.max(Math.abs(dx), Math.abs(dy), .001);
-      return { gap, face: `ellipse 110% 125% at ${Math.round(50 + 50 * dx / edge)}% ${Math.round(50 + 50 * dy / edge)}%` };
+      return `ellipse 110% 125% at ${Math.round(50 + 50 * dx / edge)}% ${Math.round(50 + 50 * dy / edge)}%`;
+    }
+    function setVar(node, key, value) {
+      if (node.style.getPropertyValue(key) !== value) node.style.setProperty(key, value);
     }
     const tint = (color, amount) => `color-mix(in srgb,${color} ${(100 * amount).toFixed(2)}%,transparent)`;
     const spill = (face, color, amount) => `radial-gradient(${face},${tint(color, amount)},transparent 95%)`;
@@ -745,50 +755,50 @@ window.__ModuleLoader__.load({
       let part = map.querySelector(`.${name}`);
       if (!enabled) { part?.remove(); return; }
       if (!part) {
-        part = document.createElement('span');
-        part.className = name;
+        part = rowElement('span', name);
         map.append(part);
       }
       return part;
     }
-    function reflectControls(map, target, sources, rows) {
+    function reflectControls(map, target, sources) {
       const near = [];
       let lamp, total = 0;
       for (const source of sources) {
         if (source === target) continue;
-        const { face, gap } = incidence(target, source);
-        const gain = 1 / (1 + (gap / 145) ** 2);
+        const gap = distance(target.r, source.r), gain = 1 / (1 + (gap / 145) ** 2);
         if (source.auto) {
           lamp = source;
-          map.style.setProperty('--mon-switch', source.color);
-          map.style.setProperty('--mon-face', `radial-gradient(${face},#000,#0009 46%,#0002 95%)`);
-          map.style.setProperty('--ah-peak', String(Math.min(.52, gain * (source.hot ? .52 : .43))));
+          setVar(map, '--mon-switch', source.color);
+          setVar(map, '--mon-face', `radial-gradient(${incidence(target, source)},#000,#0009 46%,#0002 95%)`);
+          setVar(map, '--ah-peak', String(Math.min(.52, gain * (source.hot ? .52 : .43))));
         } else {
           const amount = gain * source.power;
           if (amount < .006) continue;
-          near.push({ face, color: source.color, amount });
+          near.push({ face: incidence(target, source), color: source.color, amount });
           total += amount;
         }
       }
       // 限制中性色叠加，避免工具很多时底色发灰，也不让开关的红绿含义被反光冲掉。
       const scale = Math.min(1, .28 / (total || 1));
-      map.style.setProperty('--mon-near', near.map(s => spill(s.face, s.color, s.amount * scale)).join(',') || 'none');
+      setVar(map, '--mon-near', near.map(s => spill(s.face, s.color, s.amount * scale)).join(',') || 'none');
       map.toggleAttribute('data-switch', !!lamp);
       map.toggleAttribute('data-wave', !!lamp?.wave);
       reflectionPart(map, 'mon-glint', lamp);
+    }
+    function reflectRows(map, target, rows) {
       for (const tone of ['red', 'green']) {
-        let nearest;
-        for (const row of rows) {
-          if (row.node.dataset.tone !== tone) continue;
-          const hit = incidence(target, row);
-          if (!nearest || hit.gap < nearest.gap) nearest = { ...hit, color: row.color };
+        let nearest, gap = Infinity;
+        for (const row of rows[tone]) {
+          const d = distance(target.r, row.r);
+          if (d < gap) { nearest = row; gap = d; }
         }
         const part = reflectionPart(map, `mon-ref-${tone}`, nearest);
-        if (part) {
+        if (!part) continue;
+        if (!part.dataset.tone) {
           part.classList.add('mon-ref-row');
           part.dataset.tone = tone;
-          part.style.backgroundImage = spill(nearest.face, nearest.color, .18 / (1 + (nearest.gap / 420) ** 2));
         }
+        part.style.backgroundImage = spill(incidence(target, nearest), nearest.color, .18 / (1 + (gap / 420) ** 2));
       }
     }
     function reflectFrame(map, target, frame) {
@@ -803,14 +813,14 @@ window.__ModuleLoader__.load({
       const closest = Math.min(...edges), side = edges.indexOf(closest);
       const color = blue ? '#299cff' : red ? '#ff304c' : '#00d98c';
       map.dataset.frame = blue ? 'blue' : red ? 'red' : 'green';
-      map.style.setProperty('--mon-rim', edges.map((gap, i) => {
+      setVar(map, '--mon-rim', edges.map((gap, i) => {
         const weight = .21 / (1 + (gap / 96) ** 2);
         return `linear-gradient(${[180,270,0,90][i]}deg,${tint(color, weight)},transparent 92%)`;
       }).join(','));
       if (reflectionPart(map, 'mon-ref-comet', !blue && closest < 106)) {
-        map.style.setProperty('--mon-orbit', `inset(${edges.map((gap, i) => `${6 - gap - border[i]}px`).join(' ')} round 14px)`);
-        map.style.setProperty('--mon-core', red ? '#ffadbfad' : '#adffdaad');
-        map.style.setProperty('--mon-mist', red ? '#ff204467' : '#00eb9667');
+        setVar(map, '--mon-orbit', `inset(${edges.map((gap, i) => `${6 - gap - border[i]}px`).join(' ')} round 14px)`);
+        setVar(map, '--mon-core', red ? '#ffadbfad' : '#adffdaad');
+        setVar(map, '--mon-mist', red ? '#ff204467' : '#00eb9667');
       }
       // 反射最近一边的方块，复用该边实际的纹理、方向和起始时间。
       const strip = frame.strips[side];
@@ -824,7 +834,7 @@ window.__ModuleLoader__.load({
         bits.style.rotate = `${side * 90}deg`;
         bits.style.width = `${side % 2 ? target.height : target.width}px`;
         bits.style.height = `${(side % 2 ? target.width : target.height) + 64}px`;
-        bits.style.setProperty('--mon-phase', `${-edges[prev] - border[prev]}px ${-edges[side] - border[side]}px`);
+        setVar(bits, '--mon-phase', `${-edges[prev] - border[prev]}px ${-edges[side] - border[side]}px`);
         bits.style.opacity = String(.19 * (1 - Math.max(0, closest) / 90));
         bits.style.animationDelay = strip.delay;
       }
@@ -862,9 +872,9 @@ window.__ModuleLoader__.load({
       const power = (quick ? hot ? .34 : .21 : hot ? .23 : meter ? .2 : filled ? .15 : .07) * Number(css.opacity);
       // select、进度条等原生替换元素只投光，不插入子节点。开关与宿主按钮的受光更弱。
       const receiver = node.matches(lightSurfaces) && !node.matches('input,svg') && !node.isContentEditable;
-      const width = node.clientWidth, height = node.clientHeight;
-      const border = [node.clientTop, node.offsetWidth - width - node.clientLeft,
-        node.offsetHeight - height - node.clientTop, node.clientLeft];
+      if (!receiver) return { ...box, auto, hot, color, power, receiver };
+      const { clientWidth: width, clientHeight: height, clientLeft: left, clientTop: top } = node;
+      const border = [top, node.offsetWidth - width - left, node.offsetHeight - height - top, left];
       return { ...box, local, auto, hot, color, power, receiver, width, height, border, wave: auto && node.classList.contains('ah-ack') };
     }
     function composerRoot(group) {
@@ -881,26 +891,21 @@ window.__ModuleLoader__.load({
       return group;
     }
     // 权限在卡片内，开关在卡片下方；同一输入区的两处入口共用测量和动画层。
-    const composerLights = new WeakMap();
     function watchReflections(group) {
-      const root = composerRoot(group);
-      let shared = composerLights.get(root);
-      if (!shared) {
-        shared = { count: 0, stop: mountReflections(root) };
-        composerLights.set(root, shared);
-      }
+      const root = composerRoot(group), shared = reflectionMaps.get(root) ?? mountReflections(root);
       shared.count++;
       alignButtons(group);
-      return () => {
-        if (--shared.count) return;
-        composerLights.delete(root);
-        shared.stop();
-      };
+      return () => { if (!--shared.count) shared.remove(); };
     }
     function mountReflections(root) {
-      const forced = window.matchMedia('(forced-colors: active)');
-      const maps = new Map();
-      let pending, settleTimer;
+      const forced = window.matchMedia('(forced-colors: active)'), maps = new Map();
+      let pending, settleTimer, previous = [];
+      function unchanged(s, i) {
+        const p = previous[i];
+        return p?.node === s.node && s.x === p.x && s.y === p.y && s.r.width === p.r.width && s.r.height === p.r.height &&
+          s.color === p.color && s.power === p.power && s.auto === p.auto && s.hot === p.hot && s.wave === p.wave &&
+          s.receiver === p.receiver && (!s.receiver || maps.get(s.node)?.parentNode === s.node);
+      }
       function schedule() {
         if (pending != null || settleTimer != null || document.hidden) return;
         const wait = paintAfter - performance.now();
@@ -914,30 +919,31 @@ window.__ModuleLoader__.load({
         pending = undefined;
         if (!root.isConnected) return;
         if (paintAfter > performance.now()) return schedule();
-        const sources = [];
-        if (!forced.matches) {
-          for (const node of root.querySelectorAll(lightControls)) {
-            if (node.closest('[data-composer-overlay],[data-input-scroll],[contenteditable=true],[role=menu],[role=dialog],[hidden],[inert]')) continue;
-            const source = controlLight(node);
-            if (source) sources.push(source);
-          }
+        const sources = [], targets = new Map(), rows = { red: [], green: [] };
+        if (!forced.matches) for (const node of root.querySelectorAll(lightControls)) {
+          if (node.closest('[data-composer-overlay],[data-input-scroll],[contenteditable=true],[role=menu],[role=dialog],[hidden],[inert]')) continue;
+          const source = controlLight(node);
+          if (source) sources.push(source);
+          if (source?.receiver) targets.set(node, source);
         }
-        const targets = sources.filter(s => s.receiver);
-        const frame = targets.length && frameLights(root);
-        const rows = targets.length ? Array.from(litRows, row => lightBox(row)).filter(Boolean) : [];
+        const frame = targets.size && frameLights(root);
+        if (targets.size) for (const row of litRows) {
+          const group = rows[row.dataset.tone], box = group && lightBox(row);
+          if (box) group.push(box);
+        }
+        const changed = sources.length !== previous.length || !sources.every(unchanged);
+        previous = sources;
         for (const [node, map] of maps) {
-          if (targets.some(t => t.node === node)) continue;
+          if (targets.has(node)) continue;
           resize.unobserve(node);
           map.remove();
           maps.delete(node);
         }
-        const timing = [];
-        for (const target of targets) {
-          const { node, auto, local } = target;
+        for (const [node, target] of targets) {
+          const { auto, local } = target;
           let map = maps.get(node);
           if (!map) {
-            map = document.createElement('span');
-            map.className = 'mon-light-map';
+            map = rowElement('span', 'mon-light-map');
             map.setAttribute('aria-hidden', 'true');
             map.toggleAttribute('data-static', target.position === 'static');
             reflectionPart(map, 'mon-glass', true);
@@ -945,16 +951,16 @@ window.__ModuleLoader__.load({
             resize.observe(node);
           }
           map.style.opacity = auto ? '.32' : local ? '1' : '.55';
-          reflectControls(map, target, sources, rows);
-          const bitStart = reflectFrame(map, target, frame);
+          if (changed) reflectControls(map, target, sources);
+          reflectRows(map, target, rows);
+          target.bitStart = reflectFrame(map, target, frame);
           if (map.parentNode !== node) node.append(map);
-          timing.push({ map, bitStart });
         }
         // 读完几何再写入，最后统一对相。侧栏与红框用文档原点，开关、绿框和流星用可变速时钟。
-        if (!timing.length) return;
+        if (!targets.size) return;
         const { start, orbitStart, orbitRate } = clock();
-        for (const { map, bitStart } of timing) {
-          for (const a of map.getAnimations({ subtree: true })) {
+        for (const [node, { bitStart }] of targets) {
+          for (const a of maps.get(node).getAnimations({ subtree: true })) {
             if (!a.animationName || a.animationName === 'mon-echo') continue;
             const comet = a.animationName === 'mon-ref-orbit';
             if (comet && a.playbackRate !== orbitRate) a.playbackRate = orbitRate;
@@ -965,13 +971,12 @@ window.__ModuleLoader__.load({
       }
       // 不观察编辑器文字，也不让本层的样式回写触发下一轮重排。
       const changes = new MutationObserver(batch => {
-        for (const change of batch) {
-          const node = change.target;
-          if (node.closest('.mon-light-map,[data-input-scroll],[contenteditable=true]')) continue;
-          if (change.type === 'childList' && [...change.addedNodes, ...change.removedNodes].every(n => n.classList?.contains('mon-light-map'))) continue;
-          schedule(); break;
+        for (const { target, type, addedNodes, removedNodes } of batch) {
+          if (target.closest('.mon-light-map,[data-input-scroll],[contenteditable=true]')) continue;
+          if (type !== 'childList' || changedNodes(addedNodes) || changedNodes(removedNodes)) return schedule();
         }
       });
+      const changedNodes = nodes => Array.prototype.some.call(nodes, n => !n.classList?.contains('mon-light-map'));
       changes.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: [
         'class','hidden','disabled','aria-pressed','aria-expanded','aria-disabled','aria-busy','data-auto','data-sending','data-model-compact',
       ] });
@@ -979,31 +984,24 @@ window.__ModuleLoader__.load({
         changes.observe(node, { attributes: true, attributeFilter: ['class','style','data-theme','data-color-scheme'] });
       }
       const events = ['pointerover','pointerout','pointerdown','pointerup','focusin','focusout','transitionend'];
-      for (const event of events) root.addEventListener(event, schedule, true);
-      window.addEventListener('resize', schedule);
-      document.addEventListener('visibilitychange', schedule);
       function onScroll({ target }) {
         if (target.contains(root) || root.contains(target)) return schedule();
         for (const row of litRows) if (target.contains(row)) return schedule();
       }
-      document.addEventListener('scroll', onScroll, true);
-      forced.addEventListener('change', schedule);
-      const entry = { schedule, remove() {
-        if (!reflectionMaps.delete(entry)) return;
+      const unbind = onEvents([root, events, schedule, true], [window, ['resize'], schedule], [document, ['visibilitychange'], schedule],
+        [document, ['scroll'], onScroll, true], [forced, ['change'], schedule]);
+      const entry = { count: 0, schedule, remove() {
+        if (reflectionMaps.get(root) !== entry || !reflectionMaps.delete(root)) return;
         changes.disconnect(); resize.disconnect();
-        for (const event of events) root.removeEventListener(event, schedule, true);
-        window.removeEventListener('resize', schedule);
-        document.removeEventListener('visibilitychange', schedule);
-        document.removeEventListener('scroll', onScroll, true);
-        forced.removeEventListener('change', schedule);
+        unbind();
         clearTimeout(settleTimer);
         if (pending != null) cancelAnimationFrame(pending);
         for (const map of maps.values()) map.remove();
         maps.clear();
       } };
-      reflectionMaps.add(entry);
+      reflectionMaps.set(root, entry);
       schedule();
-      return entry.remove;
+      return entry;
     }
 
     function rowElement(tag, className, text = '') {
@@ -1011,6 +1009,25 @@ window.__ModuleLoader__.load({
       node.className = className; node.textContent = text;
       if (tag === 'button') node.type = 'button';
       return node;
+    }
+    function postJSON(url, payload, signal) {
+      return fetch(url, {
+        method: 'POST', mode: 'same-origin', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal,
+      });
+    }
+    function onEvents(...groups) {
+      const bind = method => {
+        for (const [node, events, fn, options] of groups) for (const type of events) node[method](type, fn, options);
+      };
+      bind('addEventListener');
+      return () => bind('removeEventListener');
+    }
+    const onReturn = fn => onEvents([window, ['focus'], fn], [document, ['visibilitychange'], fn]);
+    function positionMenu(node, x, y) {
+      const fit = (p, size, limit) => Math.max(6, Math.min(p, limit - size - 6)) + 'px';
+      node.style.left = fit(x, node.offsetWidth, window.innerWidth);
+      node.style.top = fit(y, node.offsetHeight, window.innerHeight);
     }
 
     const sessionMenuStyle = `
@@ -1051,11 +1068,7 @@ window.__ModuleLoader__.load({
           if (target?.isConnected) target.focus({ preventScroll: true });
         }
       }
-      function position() {
-        const fit = (p, size, limit) => Math.max(6, Math.min(p, limit - size - 6));
-        node.style.left = fit(point.x, node.offsetWidth, window.innerWidth) + 'px';
-        node.style.top = fit(point.y, node.offsetHeight, window.innerHeight) + 'px';
-      }
+      const position = () => positionMenu(node, point.x, point.y);
       function add(label, run) {
         const button = rowElement('button', '', label);
         button.setAttribute('role', 'menuitem');
@@ -1183,11 +1196,7 @@ window.__ModuleLoader__.load({
         const controller = new AbortController();
         pending.set(sessionId, controller);
         try {
-          const response = await fetch('api/auto-resume', {
-            method: 'POST', mode: 'same-origin', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-            body: JSON.stringify({ action: 'deleteSubagent', sessionId }),
-          });
+          const response = await postJSON('api/auto-resume', { action: 'deleteSubagent', sessionId }, controller.signal);
           const data = await response.json().catch(() => null);
           if (controller.signal.aborted) return;
           if (!response.ok || !data?.ok || !Array.isArray(data.removed) || !data.removed.includes(sessionId)) {
@@ -1231,10 +1240,9 @@ window.__ModuleLoader__.load({
           return modules.subscribe(() => { if (!enabled()) close(); });
         });
       }
-      const host = typeof window.addEventListener === 'function' ? window : document;
-      host.addEventListener('contextmenu', open, true);
+      const off = onEvents([typeof window.addEventListener === 'function' ? window : document, ['contextmenu'], open, true]);
       return () => {
-        host.removeEventListener('contextmenu', open, true);
+        off();
         dismiss?.(); clearAlert(); channel?.close();
         for (const controller of pending.values()) controller.abort();
         pending.clear();
@@ -1245,10 +1253,10 @@ window.__ModuleLoader__.load({
 
     const directoryIndexes = new WeakMap();
     function directories(projections) {
-      const index = { catalogs: [] };
-      if (!projections) return index;
       const saved = directoryIndexes.get(projections);
       if (saved) return saved;
+      const index = { catalogs: [] };
+      if (!projections) return index;
       for (const id in projections) {
         const values = projections[id].values;
         if (values?.subagentCatalog?.length) index.catalogs.push(id);
@@ -1281,22 +1289,18 @@ window.__ModuleLoader__.load({
       let unsubscribe, scheduled = false, closed = false;
       const checks = new Map();
       let checkTimer, checking, dirty = false;
-      const readTurns = () => modules.getSnapshot().minimumTurns ?? 1;
-      let turns = readTurns(), minimum = modules.getSnapshot().minimumSteps, segmented = usesSegments(modules);
+      let rule = modules.getSnapshot(), segmented = usesSegments(modules);
       const stopRule = modules.subscribe(() => {
-        const next = readTurns(), steps = modules.getSnapshot().minimumSteps, useSegments = usesSegments(modules);
-        if (segmented !== useSegments) {
-          segmented = useSegments;
-          if (rows.size) schedule();
-        }
-        if (turns === next && minimum === steps) return;
-        turns = next;
-        minimum = steps;
+        const next = modules.getSnapshot(), mode = usesSegments(modules);
+        const changed = next.minimumSteps !== rule.minimumSteps || (next.minimumTurns ?? 1) !== (rule.minimumTurns ?? 1);
+        rule = next;
+        if (changed || mode !== segmented) schedule();
+        segmented = mode;
+        if (!changed) return;
         checking?.abort();
         checking = undefined;
         checks.clear();
         for (const record of rows.values()) record.version = undefined;
-        if (rows.size) schedule();
       });
       function alertRow(record, shortfall) {
         // 核验仍不足时也通知当前浮层；其余同色行无需重绘。
@@ -1314,16 +1318,15 @@ window.__ModuleLoader__.load({
         if (closed || document.hidden) return;
         if (dirty) inspect(list.getSnapshot());
         if (!checks.size) return;
-        const batch = [...checks].slice(0, 10), ids = batch.map(([id]) => id);
+        const batch = [];
+        for (const pair of checks) if (batch.push(pair) === 10) break;
+        const ids = batch.map(([id]) => id);
         for (const id of ids) checks.delete(id);
         const controller = checking = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 12000);
         let confirmed, ownSteps;
         try {
-          const response = await fetch('api/auto-resume', {
-            method: 'POST', mode: 'same-origin', credentials: 'same-origin', signal: controller.signal,
-            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'sidebarShortfalls', ids }),
-          });
+          const response = await postJSON('api/auto-resume', { action: 'sidebarShortfalls', ids }, controller.signal);
           const data = response.status === 200 && await response.json();
           if (Array.isArray(data?.shortfallIds)) {
             confirmed = new Set(data.shortfallIds);
@@ -1355,21 +1358,24 @@ window.__ModuleLoader__.load({
         dirty = false;
         const versions = new Map(), byId = snapshot?.byId;
         // 宿主每次重建行摘要，但只在投影变化时更换 values。子代理也会通过列表单独更新。
-        function stamp(item) {
+        function stamp(version, item) {
           const p = snapshot.projectionsBySession?.[item.id];
           // 切换焦点只改变 mainView，不改变自身步数、轮数或完成状态。
-          return [item.id, item.running, item.updatedAt, item.seq, p?.values ?? item.projectionValues];
+          version.push(item.id, item.running, item.updatedAt, item.seq, p?.values ?? item.projectionValues);
+          return version;
         }
         for (const [id, record] of rows) {
           if (!record.views.size) continue;
           // 只核验能显示常规灯效的主会话。切走、模型未知或投影失效时同时撤销旧提醒和在途版本。
           if ((!record.value && record.ownSteps !== null) || !byId?.[id] || !/^[a-zA-Z0-9_-]{1,160}$/.test(id)) forget(id, record);
-          else versions.set(id, stamp(byId[id]));
+          else versions.set(id, stamp([], byId[id]));
         }
         if (!versions.size) return;
         for (const id in byId) {
           const child = byId[id];
-          if (child?.origin === 'subagent' && !child.removed) versions.get(child.parentId ?? child.parentSessionId)?.push(...stamp(child));
+          if (child?.origin !== 'subagent' || child.removed) continue;
+          const version = versions.get(child.parentId ?? child.parentSessionId);
+          if (version) stamp(version, child);
         }
         for (const [id, version] of versions) {
           const record = rows.get(id), prev = record.version;
@@ -1397,13 +1403,17 @@ window.__ModuleLoader__.load({
         }
       }
       // 同一提供商共享显示名查询；异步完成只重新读取最新快照，绝不直接点亮旧 DOM。
-      function matches(route) {
+      function matches(route, record) {
         const model = route?.model, provider = route?.provider;
         if (typeof model !== 'string' || !model.trim()) return false;
         // 客户端独立加载，与 modules/swarm 的 promptModel 保持一致；别名由同一谓词核对显示名。
-        const leaf = model.split('/').at(-1).trim();
-        if (/(?:^|[: ])gemini[- ]4[- ]neon[- ]high(?: (?:free|freeslow|模型))?$/i.test(leaf) ||
-            /(?:^|[: _-])(?:v?6\.3[- _]*astra|astra[- _]*(?:fast[- _]+)?v?6\.3)(?:[- _](?:fast|free|freeslow|模型))?$/i.test(leaf)) return true;
+        if (record.model !== model) {
+          record.model = model;
+          const leaf = model.slice(model.lastIndexOf('/') + 1).trim();
+          record.direct = /(?:^|[: ])gemini[- ]4[- ]neon[- ]high(?: (?:free|freeslow|模型))?$/i.test(leaf) ||
+            /(?:^|[: _-])(?:v?6\.3[- _]*astra|astra[- _]*(?:fast[- _]+)?v?6\.3)(?:[- _](?:fast|free|freeslow|模型))?$/i.test(leaf);
+        }
+        if (record.direct) return true;
         if (typeof provider !== 'string' || !provider.trim()) return false;
         const cached = names.get(provider);
         if (cached && cached.until > Date.now()) return cached.ids.has(model);
@@ -1411,10 +1421,7 @@ window.__ModuleLoader__.load({
         const entry = { controller, ids: new Set(), until: Infinity };
         names.set(provider, entry);
         const timer = setTimeout(() => controller.abort(), 5000);
-        fetch('api/auto-resume', {
-          method: 'POST', mode: 'same-origin', credentials: 'same-origin', signal: controller.signal,
-          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'sidebarModels', provider }),
-        }).then(async response => {
+        postJSON('api/auto-resume', { action: 'sidebarModels', provider }, controller.signal).then(async response => {
           const data = response.ok && await response.json();
           if (controller.signal.aborted || data?.provider !== provider || !Array.isArray(data.ids)) return;
           entry.ids = new Set(data.ids);
@@ -1437,18 +1444,22 @@ window.__ModuleLoader__.load({
         const steps = segmented ? segment(id, activity) ?? (legacy ? activity.ownSteps : undefined)
           : child ? activity?.ownSteps : record.ownSteps === undefined ? values?.sessionStats?.steps : record.ownSteps;
         const selection = values?.modelSelection;
-        if (!child && selection && !matches(selection.next ?? selection.lastUsed)) return false;
+        if (!child && selection && !matches(selection.next ?? selection.lastUsed, record)) return false;
         const missing = ((segmented || child) && steps == null) ||
           (!child && p?.state !== 'ready' && (p?.error || !selection || (!segmented && !values?.sessionStats)));
         if (missing && p?.state !== 'loading' && !record.attempted && !reads.has(id) &&
             typeof sessions.refreshProjections === 'function') waiting.add(id);
         if ((!child && !selection) || (record.failed && missing) || p?.error || p?.state === 'error' || !Number.isSafeInteger(steps) || steps < 0) return false;
-        return earlyCount(steps, minimum) ? 'red' : 'green';
+        return earlyCount(steps, rule.minimumSteps) ? 'red' : 'green';
       }
       function refresh() {
         scheduled = false;
-        if (closed || !rows.size) return;
+        if (closed || (!rows.size && !panel.size)) return;
         const snapshot = list?.getSnapshot();
+        for (const row of panel) {
+          const done = finishedChild(snapshot, row.dataset.activityRow, rule.minimumSteps ?? defaultSteps, rule.minimumTurns ?? 1, false);
+          if (row.hasAttribute('data-mon-qualified') !== done) row.toggleAttribute('data-mon-qualified', done);
+        }
         waiting.clear();
         for (const [id, record] of rows) {
           const next = check(snapshot, id, record);
@@ -1472,31 +1483,39 @@ window.__ModuleLoader__.load({
         }
         schedule();
       }
+      // 0.4 的活动面板会按状态、时间再次排序。只分隔已达标的 done 行，保持宿主组内次序。
+      let panel = new Set();
+      function orderPanel(next) {
+        if (!next.size && !panel.size) return;
+        for (const row of panel) if (!next.has(row)) row.removeAttribute('data-mon-qualified');
+        panel = next;
+        if (panel.size && list) connect();
+        else if (!rows.size) disconnect();
+      }
+      function connect() {
+        schedule();
+        if (unsubscribe) return;
+        const off = list.subscribe?.(schedule), unbind = onReturn(retry);
+        unsubscribe = () => { off?.(); unbind(); };
+      }
       function watch(id, notify, sidebar = false, child = false) {
         if (closed || !id || !list) return () => {};
-        if (!rows.size) {
-          unsubscribe = list.subscribe?.(schedule);
-          window.addEventListener('focus', retry);
-          document.addEventListener('visibilitychange', retry);
-        }
+        connect();
         let record = rows.get(id);
         if (!record) rows.set(id, record = { child, listeners: new Set(), views: new Set() });
         const group = sidebar ? record.views : record.listeners;
         group.add(notify);
         if (record.value !== undefined) notify(sidebar && record.shortfall ? 'shortfall' : record.value);
-        schedule();
         return () => {
           group.delete(notify);
           if (!record.views.size) forget(id, record);
           if (!record.listeners.size && !record.views.size) rows.delete(id);
-          if (!rows.size) disconnect();
+          if (!rows.size && !panel.size) disconnect();
         };
       }
       function disconnect() {
         unsubscribe?.();
         unsubscribe = undefined;
-        window.removeEventListener('focus', retry);
-        document.removeEventListener('visibilitychange', retry);
         clearTimeout(checkTimer);
         checkTimer = undefined;
         checking?.abort();
@@ -1504,7 +1523,7 @@ window.__ModuleLoader__.load({
         checks.clear();
         waiting.clear();
       }
-      return { watch, remember, segment, subscribeSegments, close() {
+      return { watch, orderPanel, remember, segment, subscribeSegments, close() {
         closed = true;
         bases.clear();
         readers.clear();
@@ -1583,9 +1602,9 @@ window.__ModuleLoader__.load({
         100% { transform:translate(9px,1px) rotate(-360deg); }
       }
       @keyframes mon-row-pulse { 0%,100% { opacity:1; } 50% { opacity:0; } }
-      :root[data-mon-reduced-motion] .mon-row-light { --mon-base:28%; }
-      :root[data-mon-reduced-motion] .mon-row-track::before { animation-duration:7.6s; }
-      :root[data-mon-reduced-motion] .mon-row-bits::before { animation-duration:3.1s; }
+      ${reduced} .mon-row-light { --mon-base:28%; }
+      ${reduced} .mon-row-track::before { animation-duration:7.6s; }
+      ${reduced} .mon-row-bits::before { animation-duration:3.1s; }
       @media (forced-colors:active) {
         .mon-row-flare, .mon-row-light[data-tone=red] > .mon-row-bits { display:none; }
         .mon-row-light { border:2px solid Highlight; }
@@ -1621,17 +1640,11 @@ window.__ModuleLoader__.load({
       }
     `;
     function rowLight(child) {
-      const layer = document.createElement('span');
-      layer.className = 'mon-row-light';
+      const layer = rowElement('span', 'mon-row-light');
       if (child) layer.dataset.child = '';
       layer.setAttribute('aria-hidden', 'true');
-      const track = document.createElement('span');
-      track.className = 'mon-row-track';
-      const flare = document.createElement('span');
-      flare.className = 'mon-row-flare';
-      flare.append(track);
-      const bits = document.createElement('span');
-      bits.className = 'mon-row-bits';
+      const flare = rowElement('span', 'mon-row-flare'), bits = rowElement('span', 'mon-row-bits');
+      flare.append(rowElement('span', 'mon-row-track'));
       layer.append(flare, bits, bits.cloneNode());
       // CSS 动画默认从每行各自的挂载时刻开始；统一归到文档时间原点，切换动态偏好后也重新对齐。
       function align() {
@@ -1732,10 +1745,7 @@ window.__ModuleLoader__.load({
         const controller = view.read = new AbortController(), { signal } = controller;
         const timeout = setTimeout(() => { if (active === view) close(); }, 12000);
         try {
-          const response = await fetch('api/auto-resume', {
-            method: 'POST', mode: 'same-origin', credentials: 'same-origin', signal,
-            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'sidebarReasons', sessionId: id }),
-          });
+          const response = await postJSON('api/auto-resume', { action: 'sidebarReasons', sessionId: id }, signal);
           const data = response.ok && await response.json();
           if (active !== view) return;
           const tip = reasonPanel(id, data);
@@ -1884,14 +1894,9 @@ window.__ModuleLoader__.load({
         frame ??= requestAnimationFrame(tick);
       }
       // 在宿主外层冒泡处理前接管，阻止重复滚动；保留事件传播和原生拖拽。
-      root.addEventListener('wheel', wheel, { passive: false });
-      const interrupts = ['pointerdown', 'keydown', 'dragstart', 'touchstart'];
-      for (const type of interrupts) root.addEventListener(type, stop, { capture: true, passive: true });
-      return () => {
-        stop();
-        root.removeEventListener('wheel', wheel);
-        for (const type of interrupts) root.removeEventListener(type, stop, true);
-      };
+      const unbind = onEvents([root, ['wheel'], wheel, { passive: false }],
+        [root, ['pointerdown', 'keydown', 'dragstart', 'touchstart'], stop, { capture: true, passive: true }]);
+      return () => { stop(); unbind(); };
     }
 
     const listRoots = '[data-sidebar-list-area],[role=tree],[data-session-panel-activities="subagents"]';
@@ -1905,35 +1910,13 @@ window.__ModuleLoader__.load({
         '[data-row-key^="session:"],[data-row-key^="workspace:"],template[data-mon-session],template[data-mon-child]')) return node;
     }
 
-    // 0.4 的活动面板会按状态、时间再次排序。只分隔已达标的 done 行，保持宿主组内次序。
-    function panelOrder(list, modules) {
-      let rows = new Set(), unsubscribe;
-      function update() {
-        const state = list.getSnapshot();
-        const { minimumSteps = defaultSteps, minimumTurns = 1 } = modules.getSnapshot();
-        for (const row of rows) {
-          row.toggleAttribute('data-mon-qualified', finishedChild(state, row.dataset.activityRow, minimumSteps, minimumTurns, false));
-        }
-      }
-      return next => {
-        for (const row of rows) if (!next.has(row)) row.removeAttribute('data-mon-qualified');
-        rows = next;
-        if (!rows.size || !list) { unsubscribe?.(); unsubscribe = undefined; return; }
-        if (!unsubscribe) {
-          const stopList = list.subscribe(update), stopSettings = modules.subscribe(update);
-          unsubscribe = () => { stopList(); stopSettings(); };
-        }
-        update();
-      };
-    }
-    function mountRowLights(signals, hover, list, modules) {
-      const orderPanel = panelOrder(list, modules);
+    function mountRowLights(signals, hover) {
       const keyed = '[role=treeitem][data-row-key^="session:"]', marker = 'template[data-mon-session]';
       const childMarker = 'template[data-mon-child]', activity = '[data-activity-row]';
       const targets = `${keyed},${marker},${childMarker},${activity},${listRoots}`;
       const rows = new Map(), reasons = mountRowReasons(), scrollers = new Map();
       // 仅在行或容器变化时批量读写。offsetTop 不受宿主重排过渡的 transform 影响。
-      let fitFrame;
+      let fitFrame, groups = new Set();
       function fit() {
         fitFrame = undefined;
         const edges = new Map();
@@ -1947,8 +1930,8 @@ window.__ModuleLoader__.load({
           above.bottom = 1 - gap - edge.top;
         }
         for (const { layer, top, bottom } of edges.values()) {
-          layer.style.setProperty('--mon-top', `${top}px`);
-          layer.style.setProperty('--mon-bottom', `${bottom}px`);
+          setVar(layer, '--mon-top', `${top}px`);
+          setVar(layer, '--mon-bottom', `${bottom}px`);
         }
         reasons.place();
         refreshReflections();
@@ -1983,9 +1966,9 @@ window.__ModuleLoader__.load({
         }, !item.child, item.child);
       }
       const visible = typeof IntersectionObserver === 'function' && new IntersectionObserver(entries => {
-        for (const entry of entries) {
-          const item = rows.get(entry.target);
-          if (item) entry.isIntersecting ? show(item) : hide(item);
+        for (const { target, isIntersecting } of entries) {
+          const item = rows.get(target);
+          if (item) isIntersecting ? show(item) : hide(item);
         }
       }, { rootMargin: '80px 0px' });
       function sync() {
@@ -2000,17 +1983,16 @@ window.__ModuleLoader__.load({
             const row = node.closest('[role=treeitem][aria-level]');
             if (row) { found.set(row, node.dataset.monChild); children.add(row); }
           } else if (node.matches(activity)) {
-            if (node.closest('[data-session-panel-activities="subagents"]')) {
-              found.set(node, node.dataset.activityRow);
-              children.add(node);
-              panel.add(node);
-            }
+            if (!node.closest('[data-session-panel-activities="subagents"]')) continue;
+            found.set(node, node.dataset.activityRow);
+            children.add(node);
+            panel.add(node);
           } else {
             const row = node.closest('[role=treeitem], [data-row-key], [data-session-id]');
             if (row && !row.hasAttribute('data-row-key')) found.set(row, node.dataset.monSession);
           }
         }
-        orderPanel(panel);
+        signals.orderPanel(panel);
         for (const [root, dispose] of scrollers) if (!lists.has(root)) {
           dispose();
           scrollers.delete(root);
@@ -2027,11 +2009,13 @@ window.__ModuleLoader__.load({
           rows.delete(row);
         }
         if (resize) {
-          resize.disconnect();
-          const groups = new Set();
-          for (const row of found.keys()) groups.add(row.parentElement);
-          for (const group of groups) if (group) resize.observe(group);
-        } else if (found.size) scheduleFit();
+          const next = new Set();
+          for (const row of found.keys()) if (row.parentElement) next.add(row.parentElement);
+          for (const group of groups) if (!next.has(group)) resize.unobserve(group);
+          for (const group of next) if (!groups.has(group)) resize.observe(group);
+          groups = next;
+        }
+        if (found.size) scheduleFit();
         for (const [row, id] of found) {
           if (!id || rows.has(row)) continue;
           const item = { row, id, child: children.has(row) };
@@ -2040,15 +2024,13 @@ window.__ModuleLoader__.load({
           else show(item);
         }
       }
-      const relevant = n => n.nodeType === 1 && (n.matches(targets) || (n.firstElementChild && n.querySelector(targets)));
+      const relevant = n => n.nodeType === 1 && !n.matches('.mon-light-map,.mon-row-light') &&
+        (n.matches(targets) || (n.firstElementChild && n.querySelector(targets)));
+      const containsRows = nodes => Array.prototype.some.call(nodes, relevant);
       const observer = new MutationObserver(batch => {
-        for (const change of batch) {
-          const layer = rows.get(change.target)?.layer;
-          if (change.type === 'attributes' || (layer && layer.parentNode !== change.target) ||
-              [...change.addedNodes].some(relevant) || [...change.removedNodes].some(relevant)) {
-            sync();
-            break;
-          }
+        for (const { target, type, addedNodes, removedNodes } of batch) {
+          const layer = rows.get(target)?.layer;
+          if (type === 'attributes' || (layer && layer.parentNode !== target) || containsRows(addedNodes) || containsRows(removedNodes)) return sync();
         }
       });
       const stop = glowStores.sidebar.subscribe(() => { for (const item of rows.values()) if (item.tone === 'green') paint(item); });
@@ -2061,7 +2043,7 @@ window.__ModuleLoader__.load({
         observer.disconnect();
         for (const dispose of scrollers.values()) dispose();
         scrollers.clear();
-        orderPanel(new Set());
+        signals.orderPanel(new Set());
         visible?.disconnect?.();
         if (resize) resize.disconnect();
         stop();
@@ -2072,8 +2054,7 @@ window.__ModuleLoader__.load({
     }
 
     function mountChildWave(host) {
-      const frame = document.createElement('div');
-      frame.className = 'mon-child-wave';
+      const frame = rowElement('div', 'mon-child-wave');
       frame.setAttribute('aria-hidden', 'true');
       const svg = (tag, attrs) => {
         const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -2098,19 +2079,18 @@ window.__ModuleLoader__.load({
         const points = Array.from({ length: count }, (_, i) => guide.getPointAtLength(length * i / count));
         for (const [spacing, depth, amplitude] of layers) {
           const waves = Math.max(2, Math.round(length / spacing));
-          const frames = Array.from({ length: 9 }, (_, n) => {
-            let d = `M-5 -5H${w + 5}V${h + 5}H-5Z`;
-            for (let i = 0; i < count; i++) {
-              const a = points[(i + count - 1) % count], b = points[(i + 1) % count];
-              const dx = b.x - a.x, dy = b.y - a.y;
-              const offset = (depth + amplitude * Math.sin(2 * Math.PI * (i * waves / count - n / 8))) / Math.hypot(dx, dy);
+          const frames = Array(9).fill(`M-5 -5H${w + 5}V${h + 5}H-5Z`);
+          for (let i = 0; i < count; i++) {
+            const a = points.at(i - 1), b = points[(i + 1) % count];
+            const dx = b.x - a.x, dy = b.y - a.y, norm = Math.hypot(dx, dy);
+            for (let n = 0; n < frames.length; n++) {
+              const offset = (depth + amplitude * Math.sin(2 * Math.PI * (i * waves / count - n / 8))) / norm;
               const x = points[i].x - dy * offset, y = points[i].y + dx * offset;
-              d += `${i ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`;
+              frames[n] += `${i ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`;
             }
-            return d + 'Z';
-          });
-          const path = svg('path', { d: frames[0] });
-          path.append(svg('animate', { attributeName: 'd', values: frames.join(';'), repeatCount: 'indefinite' }));
+          }
+          const path = svg('path', { d: frames[0] + 'Z' });
+          path.append(svg('animate', { attributeName: 'd', values: frames.join('Z;') + 'Z', repeatCount: 'indefinite' }));
           canvas.append(path);
         }
         guide.remove();
@@ -2163,10 +2143,11 @@ window.__ModuleLoader__.load({
       });
     }
 
+    const noSegments = () => () => {};
     function activityReading(Pill, props, modules, signals) {
       const activity = props.useProjection('monActivity');
       const segmented = React.useSyncExternalStore(modules.subscribe, () => usesSegments(modules));
-      const current = React.useSyncExternalStore(signals.subscribeSegments,
+      const current = React.useSyncExternalStore(segmented && activity?.segmentSteps === undefined ? signals.subscribeSegments : noSegments,
         () => segmented ? signals.segment(props.sessionId, activity) : activity?.turnSteps);
       function useProjection(key, ...args) {
         const projected = props.useProjection(key, ...args);
@@ -2184,12 +2165,23 @@ window.__ModuleLoader__.load({
     function finishedChild(state, id, minimum, turns, running) {
       const child = state?.byId?.[id], projection = state?.projectionsBySession?.[id];
       if (child?.origin !== 'subagent' || child.removed || (running ?? child.running) ||
-          child.formatStatus === 'migration-required' || projection?.state === 'migration-required') return false;
-      const field = key => projection?.values?.[key] ?? child.projectionValues?.[key];
+          child.formatStatus === 'migration-required' || projection?.state === 'migration-required' ||
+          projection?.error || projection?.state === 'error') return false;
+      const fallback = child.projectionValues, values = projection?.values ?? fallback;
+      if (!values) return false;
+      const saved = qualifications.get(values);
+      if (saved && saved.fallback === fallback && saved.minimum === minimum && saved.turns === turns) return saved.done;
+      const done = qualified(values, fallback, minimum, turns);
+      qualifications.set(values, { fallback, minimum, turns, done });
+      return done;
+    }
+    const qualifications = new WeakMap();
+    function qualified(values, fallback, minimum, turns) {
+      const field = key => values?.[key] ?? fallback?.[key];
       const timing = field('subagentTiming'), inbox = field('inbox'), goal = field('goal');
       if (timing?.lastTurnCompleted !== true || timing.active || inbox?.['next-step']?.length || inbox?.['next-turn']?.length ||
           (goal?.goal ?? goal?.current)?.phase === 'active') return false;
-      const activity = activityOf(state, id);
+      const activity = field('monActivity');
       if (!Number.isSafeInteger(activity?.ownSteps) || activity.ownSteps < minimum) return false;
       // 只刷新前端时，旧投影的自身步骤足以证明至少一轮；含继承前缀时不能借用原生累计轮数。
       const count = activity.ownTurns ?? (activity.floor === 0 ? field('sessionStats')?.turns : undefined) ?? 1;
@@ -2227,8 +2219,9 @@ window.__ModuleLoader__.load({
           const done = finishedChild(state, entry.id, minimum, turns, statuses?.get(entry.id)?.running);
           (done ? bottom : front).push(taggedEntry(entry, summaries));
         }
-        const subagentCatalog = front.concat(bottom), old = previous[id].values.subagentCatalog;
-        if (subagentCatalog.every((entry, i) => entry === old[i])) continue;
+        const old = previous[id].values.subagentCatalog;
+        if (front.every((item, i) => item === old[i]) && bottom.every((item, i) => item === old[front.length + i])) continue;
+        const subagentCatalog = bottom.length ? front.concat(bottom) : front;
         if (view === previous) view = { ...previous };
         view[id] = { ...snapshot, values: { ...snapshot.values, subagentCatalog } };
       }
@@ -2237,7 +2230,8 @@ window.__ModuleLoader__.load({
     }
     function catalogReading(Catalog, props, modules) {
       const statuses = props.useSessionStatus(s => s);
-      const { minimumSteps = defaultSteps, minimumTurns = 1 } = React.useSyncExternalStore(modules.subscribe, modules.getSnapshot);
+      const minimumSteps = React.useSyncExternalStore(modules.subscribe, () => modules.getSnapshot().minimumSteps) ?? defaultSteps;
+      const minimumTurns = React.useSyncExternalStore(modules.subscribe, () => modules.getSnapshot().minimumTurns) ?? 1;
       const useSessions = (select, ...args) => props.useSessions(state => {
         const result = select(state);
         return result === state.projectionsBySession
@@ -2255,16 +2249,16 @@ window.__ModuleLoader__.load({
     function syncVisuals(data) {
       const item = data.settings ?? data;
       if (!positive(item.minimumSteps) || !positive(item.minimumTurns)) return;
-      const enabled = data.settings ? item.enabled : item.active;
-      const mode = enabled === false ? 'off' : 'resume';
+      const mode = (data.settings ? item.enabled : item.active) === false ? 'off' : 'resume';
       const { minimumSteps, minimumTurns } = item;
+      const sameLimits = visualState.minimumSteps === minimumSteps && visualState.minimumTurns === minimumTurns;
+      if (!data.settings && sameLimits && visualState.automation.mode === mode) return;
       const setup = data.settings && typeof data.needsSetup === 'boolean' ? {
         needsSetup: data.needsSetup, resumeAvailable: data.available,
       } : {};
       const automation = data.settings ? { mode, tokenLimit: item.tokenLimit, stepLimit: item.stepLimit, provider: item.provider, model: item.model }
         : { ...visualState.automation, mode };
-      if (visualState.minimumSteps === minimumSteps && visualState.minimumTurns === minimumTurns &&
-        Object.keys(automation).every(k => automation[k] === visualState.automation[k]) &&
+      if (sameLimits && Object.keys(automation).every(k => automation[k] === visualState.automation[k]) &&
         Object.keys(setup).every(k => setup[k] === visualState[k])) return;
       visualState = { ...visualState, minimumSteps, minimumTurns, automation, ...setup };
       for (const fn of visualListeners) fn();
@@ -2372,11 +2366,9 @@ window.__ModuleLoader__.load({
         setupChannel.onmessage = refresh;
       } catch { /* 聚焦时仍会读取已保存设置。 */ }
       refresh();
-      window.addEventListener('focus', refresh);
-      document.addEventListener('visibilitychange', refresh);
+      const unbind = onReturn(refresh);
       ctx.effect?.(() => () => {
-        setupChannel?.close(); controller?.abort(); window.removeEventListener('focus', refresh);
-        document.removeEventListener('visibilitychange', refresh);
+        setupChannel?.close(); controller?.abort(); unbind();
         stopMenus(); stopRows?.(); signals.close(); disposeGlow(); stopMotion();
         visualListeners.clear();
       });
@@ -2387,10 +2379,7 @@ window.__ModuleLoader__.load({
     const positive = n => Number.isSafeInteger(n) && n > 0
 
     async function api(body, signal) {
-      const response = await fetch('api/auto-resume', {
-        method: 'POST', mode: 'same-origin', credentials: 'same-origin', signal,
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-      })
+      const response = await postJSON('api/auto-resume', body, signal)
       const data = await response.json().catch(() => null)
       if (!response.ok || !data || data.error) throw new Error(data?.error || `续接服务异常（HTTP ${response.status}）`)
       if (body.sessionId != null && data.sessionId !== body.sessionId) throw new Error('续接服务返回了其他会话的状态')
@@ -2550,8 +2539,7 @@ window.__ModuleLoader__.load({
       const [state, setState] = useState(null), [saving, setSaving] = useState(false), [error, setError] = useState('')
       const [group, bindGroup] = useState(null)
       const [switched, setSwitched] = useState(false)
-      const status = state
-      const displayProgress = useResumeEffects(group, status, sessionId)
+      const displayProgress = useResumeEffects(group, state, sessionId)
       const pending = useRef(null)
       const run = React.useCallback(async enabled => {
         const writing = typeof enabled === 'boolean'
@@ -2565,7 +2553,10 @@ window.__ModuleLoader__.load({
         try {
           const body = writing ? { action: 'setAuto', sessionId, enabled } : { action: 'status', sessionId }
           const next = await api(body, controller.signal)
-          if (!controller.signal.aborted) { setState(next); setSwitched(writing) }
+          if (!controller.signal.aborted) {
+            setState(old => old?.progress && next.progress && sameFields(old, next, 'progress') && sameFields(old.progress, next.progress) ? old : next)
+            setSwitched(writing)
+          }
         } catch (e) {
           if (!controller.signal.aborted) { setState(null); setError(e.message) }
         } finally {
@@ -2575,14 +2566,12 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const refresh = () => { if (document.visibilityState === 'visible') run() }
         refreshDocks.add(refresh)
-        window.addEventListener('focus', refresh)
-        document.addEventListener('visibilitychange', refresh)
+        const unbind = onReturn(refresh)
         const timer = setInterval(refresh, 2500)
         const first = enterMain(sessionId) ? setTimeout(refresh, switchSettle) : (refresh(), null)
         return () => {
           clearTimeout(first); clearInterval(timer); refreshDocks.delete(refresh)
-          window.removeEventListener('focus', refresh)
-          document.removeEventListener('visibilitychange', refresh)
+          unbind()
           pending.current?.controller.abort(); pending.current = null
         }
       }, [run])

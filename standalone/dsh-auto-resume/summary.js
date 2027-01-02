@@ -20,10 +20,13 @@ export function transcript(messages, exclude) {
   for (const m of messages) {
     const kind = m.source?.kind
     if (m.role === 'system' || m.role === 'developer' || kind === 'runtime-context' || exclude?.(m)) continue
-    const text = m.content.map(blockText).filter(Boolean).join('\n')
+    const [single] = m.content
+    const text = m.content.length === 1 && single.type === 'text' && typeof single.text === 'string'
+      ? single.text : m.content.map(blockText).filter(Boolean).join('\n')
+    if (!text.trim()) continue
     const role = kind === 'compact-checkpoint' ? '前次摘要' : m.role === 'tool'
       ? `工具${m.isError ? '错误' : '结果'} #${m.toolCallId ?? m.source?.callId ?? ''}` : m.role
-    if (text.trim()) rows.push(`[${role}]\n${text}`)
+    rows.push(`[${role}]\n${text}`)
   }
   return rows.join('\n\n')
 }
@@ -62,9 +65,12 @@ export async function summarize(ctx, input, route, signal, owned, check, exclude
   const budget = capacity ? Math.floor((capacity - 2 * maxTokens) * 0.85) - 256 : Infinity
   if (budget < 1) throw new Error('压缩模型的上下文窗口过小')
   const estimate = ctx.tokenMeter.estimateMessage(userMessage(source))
-  // DSH 的字符估算对中文较宽松，按非 ASCII 字符数补足预算。
-  const weight = Math.max(estimate, (source.match(/[^\x00-\x7F]/g)?.length || 0) + Math.ceil(source.length / 3))
-  const count = Math.max(1, Math.ceil(weight / budget))
+  // 与原非 ASCII 正则一样按 UTF-16 码元计数。上界仍在预算内时无需再扫整份历史。
+  let weight = Math.ceil(source.length / 3)
+  if (weight + source.length > Math.max(budget, estimate)) {
+    for (let i = 0; i < source.length; i++) if (source.charCodeAt(i) > 127) weight++
+  }
+  const count = Math.max(1, Math.ceil(Math.max(estimate, weight) / budget))
   const size = Math.ceil(source.length / count)
   let output = '', usage
   for (let i = 0; i < source.length; i += size) {

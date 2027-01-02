@@ -48,14 +48,13 @@ export const activityProjection = {
   apply(state, event) {
     const { type, data, seq } = event
     if (seq < state.floor) return state
-    if (checkpointId(event)) return { ...state, segmentSteps: 0 }
-    if (type === 'turn/start' || type === 'step/start' || type === 'step/end') {
-      const turn = data.turn
-      if (turn !== state.turn) state = { ...state, turn, turnSteps: 0 }
-      if (type === 'step/end') return { ...state, ownSteps: state.ownSteps + 1,
-        ownTurns: state.ownTurns + (state.turnSteps === 0 ? 1 : 0),
-        turnSteps: state.turnSteps + 1, segmentSteps: state.segmentSteps + 1 }
+    if (type === 'step/end') {
+      const turn = data.turn, previous = turn === state.turn ? state.turnSteps : 0
+      return { ...state, turn, ownSteps: state.ownSteps + 1, ownTurns: state.ownTurns + (previous === 0 ? 1 : 0),
+        turnSteps: previous + 1, segmentSteps: state.segmentSteps + 1 }
     }
+    if ((type === 'turn/start' || type === 'step/start') && data.turn !== state.turn) return { ...state, turn: data.turn, turnSteps: 0 }
+    if (type === 'user/message' && checkpointId(event)) return { ...state, segmentSteps: 0 }
     if (type === 'assistant/message') {
       const reading = decodeReading(data)
       if (reading) return { ...state, decodeTokens: state.decodeTokens + reading.tokens, decodeMs: state.decodeMs + reading.ms }

@@ -41,7 +41,7 @@ export function promptModel(name) {
   if (!modelAllowsAuto(name)) return false
   // 只看最后一个路由段。保留既有的 GPT/DSH 前缀、紧凑写法、反序和 Fast/Free 显示名，
   // 不把提供方名、16.3、6.30、Astral 或其他 Neon 档位当成目标型号。
-  const leaf = name.split('/').at(-1).trim()
+  const leaf = name.slice(name.lastIndexOf('/') + 1).trim()
   return /(?:^|[: ])gemini[- ]4[- ]neon[- ]high(?: (?:free|freeslow|模型))?$/i.test(leaf) ||
     /(?:^|[: _-])(?:v?6\.3[- _]*astra|astra[- _]*(?:fast[- _]+)?v?6\.3)(?:[- _](?:fast|free|freeslow|模型))?$/i.test(leaf)
 }
@@ -58,7 +58,8 @@ export function swarmNudge({ role, source, content }) {
     /^会话累计 \d+\/\d+ 步、\d+\/\d+ 轮，尚未达标$/.test(source.summary) &&
     content?.length === 1 && content[0]?.type === 'text' && content[0].text?.startsWith(noticePrefix + '会话累计 ')
 }
-export const excludeFromSummary = message => swarmCopy(message) || swarmNudge(message) || childNotice(message)
+export const excludeFromSummary = message => message.role === 'user' && message.source?.form === 'notice' &&
+  (swarmCopy(message) || swarmNudge(message) || childNotice(message))
 function systemPart(message) {
   if (message.role === 'system' && message.source?.kind === 'system-prompt' && Array.isArray(message.source.sections)) {
     return message.source.sections.find(part => part.name === sectionName && part.state === 'active')
@@ -94,10 +95,16 @@ export function createPromptScope(ctx, sessions) {
       const route = modelSelection === undefined ? assembly.variables : modelSelection
       const enabled = await allowed(route, signal)
       const value = enabled ? text : ''
-      const sections = assembly.sections.map(s => s.name === sectionName && s.text !== value ? { ...s, text: value } : s)
-      if (agent && signal) prepared.set(signal, { agent, modelSelection, enabled,
-        provider: route?.provider, model: route?.model, present: !!value && sections.some(s => s.name === sectionName) })
-      return { ...assembly, sections }
+      const sections = assembly.sections
+      let changed, present = false
+      for (let i = 0; i < sections.length; i++) {
+        const part = sections[i]
+        if (part.name !== sectionName) continue
+        present = !!value
+        if (part.text !== value) (changed ??= sections.slice())[i] = { ...part, text: value }
+      }
+      if (agent && signal) prepared.set(signal, { agent, modelSelection, enabled, present, provider: route?.provider, model: route?.model })
+      return changed ? { ...assembly, sections: changed } : assembly
     }, { prepend: true })
   }
   async function step({ agent, signal, modelSelection }) {
@@ -126,9 +133,15 @@ export function createPromptScope(ctx, sessions) {
         legacySent.set(session, step.enabled && (step.present || legacySent.get(session) === true))
       }
     }
-    const hasRoles = messages?.some(swarmCopy)
-    const hasPrompts = hasRoles || messages?.some(systemPart)
-    const hasAuto = messages?.some(m => childNotice(m) || swarmNudge(m))
+    let hasRoles = false, hasSystem = false, hasAuto = false
+    for (const m of messages ?? []) {
+      if (m.role === 'system' && !hasRoles && !hasSystem) hasSystem = !!systemPart(m)
+      if (m.role !== 'user' || m.source?.form !== 'notice') continue
+      hasRoles ||= swarmCopy(m)
+      hasAuto ||= childNotice(m) || swarmNudge(m)
+      if (hasRoles && hasAuto) break
+    }
+    const hasPrompts = hasRoles || hasSystem
     if (hasPrompts || hasAuto) {
       return async () => {
         const include = !hasPrompts || await allowed(options, signal)
@@ -594,7 +607,9 @@ export function installSwarm(ctx, relay, prompt, minimumTurns = () => minimumTur
     }
     if (!decision.messages?.length) return decision
     const s = agent.session, notes = [], state = states.get(s), run = runs.get(agent.id)
-    const claimed = messages.filter(m => decision.messages.includes(m))
+    const received = decision.messages
+    const accepted = messages !== received && messages.length > 8 && received.length > 8 ? new Set(received) : null
+    const claimed = messages === received ? messages : messages.filter(m => accepted ? accepted.has(m) : received.includes(m))
     const inbox = receipts.get(agent)
     const results = [], turns = requiredTurns(minimumTurns()), minimum = currentMinimum()
     for (const m of claimed) {

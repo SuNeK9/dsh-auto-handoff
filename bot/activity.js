@@ -2,7 +2,7 @@
 import { ownStats } from '../modules/swarm/stats.js'
 import { readProjections } from '../modules/children/evidence.js'
 
-const natural = n => Number.isSafeInteger(n) && n >= 0
+export const natural = n => Number.isSafeInteger(n) && n >= 0
 const identifier = value => typeof value === 'string' && /^[A-Za-z][\w.:-]*(?:\/[\w.:-]+)*$/.test(value) &&
   value.length <= 80 && !/(?:token|secret|password|api[_-]?key|sk[-_]|bearer)/i.test(value) ? value : ''
 const actions = { list: '列出', describe: '查看', execute: '执行', manual: '发起', retry: '重试', status: '查询',
@@ -40,17 +40,17 @@ export function viewActivity(activity, lookup) {
 
 export function activityLog(now, initial, lookup) {
   const start = now(), events = []
-  let models = 0, revision = 0, agent, handoff
+  let models = 0, revision = 0, agent, handoff, lastGroup
   function record(source, label) {
     const prev = events.at(-1), ms = Math.max(0, now() - start)
     revision++
     // 逐字输出压成一段；离散的同名调用、步骤、消息仍保留各自的时间。
-    const group = label.split(' · ')[0]
-    if (source === prev?.source && ['正在回复', '正在思考', '正在准备工具调用'].includes(group) &&
-        prev.label.split(' · ')[0] === group) Object.assign(prev, { label, ms })
+    const group = label.match(/^(正在回复|正在思考|正在准备工具调用)(?: · |$)/)?.[1]
+    if (group && group === lastGroup && source === prev.source) Object.assign(prev, { label, ms })
     else {
       events.push({ source, label, ms })
       if (events.length > 48) events.shift()
+      lastGroup = group
     }
   }
   record('管家', initial)
@@ -64,9 +64,7 @@ export function activityLog(now, initial, lookup) {
     native(state) { agent = state; record('Agent', state.label) },
     snapshot(result) {
       const ms = Math.max(0, now() - start)
-      const view = viewActivity({ revision, models, ms, events, ...(agent && { agent }), ...(handoff && { handoff }) }, lookup)
-      if (result) view.result = result
-      return view
+      return viewActivity({ revision, models, ms, events, ...(agent && { agent }), ...(handoff && { handoff }), ...(result && { result }) }, lookup)
     },
   }
 }
@@ -98,15 +96,6 @@ function describe(type, data, calls) {
   if (Object.hasOwn(labels, type)) return labels[type]
 }
 
-function identity(ctx, s, source) {
-  if (!s || s.id !== source.id || (source.createdAt != null && s.header?.createdAt !== source.createdAt)) return false
-  if (ctx.sessions?.get && ctx.sessions.get(s.id) !== s) return false
-  if (source.workspace != null && ctx.workspaceRegistry?.list) {
-    const owners = ctx.workspaceRegistry.list().filter(w => w.sessionIds.includes(s.id))
-    if (owners.length > 1 || (owners[0]?.id ?? '') !== source.workspace) return false
-  }
-  return true
-}
 function stats(ctx, session) {
   try {
     const { sessionStats } = readProjections(ctx, session, ['sessionStats'])
@@ -121,10 +110,13 @@ export function observeAgent(ctx, source, publish) {
   const calls = new Map(), off = []
   let live = true, session, seq = -1, revision = -1, attempt, index = -1, ended = false, turn, step, totals = {}
   function accepts(s) {
-    if (!live || !identity(ctx, s, source)) return false
-    if (session && session !== s) return false
-    session = s
-    return true
+    if (!live || !s || s.id !== source.id || (source.createdAt != null && s.header?.createdAt !== source.createdAt)) return false
+    if (ctx.sessions?.get && ctx.sessions.get(s.id) !== s) return false
+    if (source.workspace != null && ctx.workspaceRegistry?.list) {
+      const owners = ctx.workspaceRegistry.list().filter(w => w.sessionIds.includes(s.id))
+      if (owners.length > 1 || (owners[0]?.id ?? '') !== source.workspace) return false
+    }
+    return (session ??= s) === s
   }
   function show(label, data) {
     if (!label) return

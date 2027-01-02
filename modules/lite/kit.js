@@ -3,18 +3,18 @@ import { basename, dirname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // 内置包与 Scoop current 共用同一组程序名；不执行 shims、不猜版本、不遍历程序、不联网。
-const files = {
+const files = Object.entries({
   FD: 'fd/current/fd.exe', FZF: 'fzf/current/fzf.exe', RG: 'ripgrep/current/rg.exe',
   JQ: 'jq/current/jq.exe', BAT: 'bat/current/bat.exe', ZIP: '7zip/current/7z.exe',
   GH: 'gh/current/bin/gh.exe', QEMU: 'qemu/current/qemu-system-x86_64.exe'
-}
+})
 const runner = fileURLToPath(new URL('./kit.ps1', import.meta.url))
 const localPath = p => typeof p === 'string' && /^[a-z]:[\\/]/i.test(p) && !/[\r\n\0]/.test(p)
 function file(p) {
   try { return statSync(p, {throwIfNoEntry:false})?.isFile() === true } catch { return false }
 }
 export function discover(root = '', env = process.env) {
-  return external(root, env, Object.entries(files))
+  return external(root, env, files)
 }
 function external(root, env, entries) {
   if (!entries.length || typeof root !== 'string' || (root && !localPath(root))) return {}
@@ -27,10 +27,14 @@ function external(root, env, entries) {
     if (localPath(env.USERPROFILE)) roots.push(join(env.USERPROFILE, 'scoop'))
   }
   const bins = {}
+  let missing = entries.length
   for (const dir of new Set(roots.filter(localPath).map(normalize))) {
     for (const [name, relative] of entries) {
+      if (bins[name]) continue
       const path = join(dir, 'apps', relative)
-      if (!bins[name] && file(path)) bins[name] = path
+      if (!file(path)) continue
+      bins[name] = path
+      if (--missing === 0) return bins
     }
   }
   return bins
@@ -38,12 +42,12 @@ function external(root, env, entries) {
 export function resolveTools(root = '', env = process.env) {
   const dir = join(dirname(runner), 'bin')
   const bins = {}
-  for (const [name, relative] of Object.entries(files)) {
+  for (const [name, relative] of files) {
     const path = join(dir, basename(relative))
     if (file(path)) bins[name] = path
   }
   // 默认只为包内缺项查找外部程序；显式配置的根则按项覆盖，不混入其它根。
-  const wanted = Object.entries(files).filter(([name]) => root || !bins[name])
+  const wanted = files.filter(([name]) => root || !bins[name])
   Object.assign(bins, external(root, env, wanted))
   const catalog = join(dir, 'machines.txt')
   if (!bins.QEMU && file(catalog)) bins.MACHINES = catalog

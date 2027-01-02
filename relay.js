@@ -191,7 +191,8 @@ export class Relay {
   }
 
   mainBusy() {
-    return [...this.records.values()].some(j => active.has(j.phase) || this.pendingDone.has(j))
+    for (const job of this.records.values()) if (active.has(job.phase) || this.pendingDone.has(job)) return true
+    return false
   }
 
   cleanupAllowed(epoch = this.cleanupEpoch) {
@@ -773,8 +774,8 @@ export class Relay {
       if (!targetId || targetId === sessionId) throw new Error('新会话标识无效')
       if (!await this.change(job, { phase: 'sending', targetId })) return
     }
-    const parents = [...this.records.values()].filter(p => p.phase === 'done' && p.targetId === sessionId)
-    const predecessor = parents.length === 1 && this.sameChain(parents[0], job) ? parents[0] : null
+    const candidate = this.parentOf(sessionId)
+    const predecessor = candidate && this.sameChain(candidate, job) ? candidate : null
     const number = job.targetNumber ?? (predecessor ? (predecessor.targetNumber ?? 2) + 1 : 2)
     const label = job.projectLabel ?? predecessor?.projectLabel ?? projectName(document?.text ?? '', info.root)
     info.newTitle = handoffTitle(label, number)
@@ -807,16 +808,25 @@ export class Relay {
     })
     if (receipt?.accepted !== true) throw new Error('宿主未确认接收交接消息')
     if (!this.current(job)) return
-    const confirmed = [...this.records.values()].filter(p => p.phase === 'done' && p.targetId === sessionId)
-    const parent = confirmed.length === 1 ? confirmed[0] : null
+    const parent = this.parentOf(sessionId)
     const skipped = job.cleanupSkipped || !this.cleanupAllowed()
     const previous = !skipped && parent && !parent.cleanupSkipped && !parent.cleanupKeep && !this.pendingDone.has(parent) && this.sameChain(parent, job)
       ? { sessionId: parent.sessionId, id: parent.id } : undefined
     await this.finish(job, { phase: 'done', previous,
       ...(skipped && { cleanupSkipped: true, sourceRevision: undefined }),
-      ...(!previous && confirmed.length && !skipped && { cleanupRetained: parent?.cleanupSkipped ? 'disabled' : 'unlinked' }) })
+      ...(!previous && parent !== undefined && !skipped && { cleanupRetained: parent?.cleanupSkipped ? 'disabled' : 'unlinked' }) })
     const done = this.records.get(sessionId)
     if (done?.phase === 'done' && done.id === job.id && previous) await this.enqueueCleanup(done)
+  }
+
+  // 无前序返回 undefined，多个前序返回 null；两者都不能建立清理链。
+  parentOf(id) {
+    let parent
+    for (const job of this.records.values()) if (job.phase === 'done' && job.targetId === id) {
+      if (parent) return null
+      parent = job
+    }
+    return parent
   }
 
   sameChain(old, next) {
@@ -834,7 +844,7 @@ export class Relay {
       !this.pendingDone.has(old) && !this.pendingDone.has(next) && !old.cleanupSkipped && !next.cleanupSkipped &&
       !old.cleanupKeep && !next.cleanupRetained &&
       next.previous?.sessionId === old.sessionId && next.previous.id === old.id && this.sameChain(old, next) &&
-      ![...this.records.values()].some(p => p !== old && p.targetId === next.sessionId && p.phase === 'done')
+      this.parentOf(next.sessionId) === old
   }
 
   cleanupStatus() {

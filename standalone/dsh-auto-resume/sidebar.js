@@ -17,7 +17,7 @@ function promptModel(name) {
   if (!modelAllowsAuto(name)) return false
   // 只看最后一个路由段。保留既有的 GPT/DSH 前缀、紧凑写法、反序和 Fast/Free 显示名，
   // 不把提供方名、16.3、6.30、Astral 或其他 Neon 档位当成目标型号。
-  const leaf = name.split('/').at(-1).trim()
+  const leaf = name.slice(name.lastIndexOf('/') + 1).trim()
   return /(?:^|[: ])gemini[- ]4[- ]neon[- ]high(?: (?:free|freeslow|模型))?$/i.test(leaf) ||
     /(?:^|[: _-])(?:v?6\.3[- _]*astra|astra[- _]*(?:fast[- _]+)?v?6\.3)(?:[- _](?:fast|free|freeslow|模型))?$/i.test(leaf)
 }

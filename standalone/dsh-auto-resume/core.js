@@ -8,17 +8,20 @@ const neonWord = /(?:^|[^a-z])neon(?:high|medium|mid|low)?(?![a-z])/i
 export function isNeon(name) {
   if (typeof name !== 'string') return false
   const text = name.normalize('NFKC')
-  return neonWord.test(text) || neonWord.test(text.replace(/[a-z](?=[A-Z])|[A-Z](?=[A-Z][a-z])/g, '$& '))
+  return /neon/i.test(text) && (neonWord.test(text) || neonWord.test(text.replace(/[a-z](?=[A-Z])|[A-Z](?=[A-Z][a-z])/g, '$& ')))
 }
 export const isResumeModelBlocked = name => isAstra(name) || isNeon(name)
 
 export async function resumeModels(llm) {
   if (!llm?.listProviders) return []
   const lists = await Promise.allSettled(llm.listProviders().map(async ({ id: provider }) => {
-    const rows = await llm.listModels(provider)
-    return rows.filter(row => row.provider === provider && row.id && !isResumeModelBlocked(row.id) && !isResumeModelBlocked(row.name)
-      && (!row.inputModalities || row.inputModalities.includes('text')))
-      .map(row => ({ provider, model: row.id, name: row.name || row.id }))
+    const models = []
+    for (const { provider: owner, id, name, inputModalities } of await llm.listModels(provider)) {
+      if (owner !== provider || !id || inputModalities && !inputModalities.includes('text') ||
+          isResumeModelBlocked(id) || name !== id && isResumeModelBlocked(name)) continue
+      models.push({ provider, model: id, name: name || id })
+    }
+    return models
   }))
   return lists.flatMap(row => row.status === 'fulfilled' ? row.value : [])
 }
@@ -39,19 +42,20 @@ export function createProgress() {
   const progress = new WeakMap()
   return session => {
     let state = progress.get(session)
-    const floor = session.inheritedEventCount ?? 0
-    if (!state || state.floor !== floor || state.next > session.seq) {
+    const floor = session.inheritedEventCount ?? 0, end = session.seq
+    if (!state || state.floor !== floor || state.next > end) {
       state = { floor, next: floor, totalSteps: 0, turns: 0, baseSteps: 0, segment: null, boundaries: [],
         get steps() { return this.totalSteps - this.baseSteps } }
       progress.set(session, state)
     }
-    while (state.next < session.seq) {
+    while (state.next < end) {
       const e = session.eventAt(state.next++)
       if (e.type === 'step/end') {
         state.totalSteps++
         if (state.lastTurn !== e.data.turn) state.turns++
         state.lastTurn = e.data.turn
       }
+      if (e.type !== 'user/message') continue
       const id = checkpointId(e)
       if (id) {
         state.boundaries.push(id)
@@ -68,10 +72,10 @@ export function createProgress() {
 export function shouldResume(session, { tokens, steps }, { tokenLimit, stepLimit }) {
   const { nodes } = session.surface
   const reached = tokens >= tokenLimit || steps >= stepLimit
-  if (!reached && nodes.length < stepLimit) return false
   let replies = 0
-  for (const seq of nodes) {
-    const event = session.eventAt(seq)
+  for (let i = 0; i < nodes.length; i++) {
+    if (!reached && replies + nodes.length - i < stepLimit) return false
+    const event = session.eventAt(nodes[i])
     if (reached && event.type !== 'system/message' && event.data.source?.kind !== 'compact-checkpoint') return true
     if (event.type === 'assistant/message' && ++replies >= stepLimit) return true
   }

@@ -101,7 +101,8 @@ export async function openSettings(ctx, runtime, { tokenLimit = 240000, handoffS
 
   const automation = () => state.automation ?? initialAutomation
   const catalog = () => resumeModels(ctx.get?.('llm') ?? ctx.llm)
-  const preview = () => qualificationPrompts(state.minimumTurns, state.minimumSteps)
+  let renderedPrompts
+  const preview = () => renderedPrompts ??= qualificationPrompts(state.minimumTurns, state.minimumSteps)
   function snapshot() {
     const { children, lite, relay, butler, resume } = runtime
     const customPrompts = promptKeys.filter(key => Object.hasOwn(state, key))
@@ -202,6 +203,7 @@ export async function openSettings(ctx, runtime, { tokenLimit = 240000, handoffS
       live = { ...next.values }
       const reset = changedMode || nextHandoffSteps !== state.handoffStepLimit || nextTokenLimit !== state.tokenLimit
       const switched = changedMode && requested.mode !== automation().mode
+      if (nextMinimumSteps !== state.minimumSteps || nextMinimumTurns !== state.minimumTurns) renderedPrompts = undefined
       state = next
       if (switched || changed.includes('children')) children?.resetNotices?.()
       if (switched) relay?.sessions?.resetNudges?.()

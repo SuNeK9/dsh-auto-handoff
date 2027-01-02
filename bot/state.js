@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { viewActivity } from './activity.js'
+import { natural as count, viewActivity } from './activity.js'
 import { soulTemplate } from './policy.js'
 
 export class BotServiceError extends Error {}
@@ -74,7 +74,7 @@ function validAvatar(value) {
 }
 const repeatLabels = { once: '仅一次', hourly: '每小时', daily: '每天', weekly: '每周', interval: '固定间隔' }
 const repeats = Object.keys(repeatLabels)
-const validTime = n => Number.isSafeInteger(n) && n >= 0 && n < 253402300800000
+const validTime = n => count(n) && n < 253402300800000
 // 仅接受整秒。一次性倒计时也保留时长，便于列表复核、阻止重复确认；到点一律看 at。
 const validSeconds = n => Number.isSafeInteger(n) && n > 0 && n <= 2147483647
 function validPeriod({ repeat, seconds }) {
@@ -162,7 +162,7 @@ export function intake(files = [], model) {
 export function validate(state) {
   const { schema, seq, bots, profiles, tasks } = state
   const ok = value => check(value, '管家数据格式异常，请检查本地存储。')
-  ok(schema === 1 && Number.isSafeInteger(seq) && seq >= 0)
+  ok(schema === 1 && count(seq))
   ok(Array.isArray(bots) && bots.length && bots.length <= 16 && !bots[0].parentId)
   ok(Array.isArray(profiles) && profiles.length <= bots.length && Array.isArray(tasks) && tasks.length <= 32)
   const ids = new Set()
@@ -170,7 +170,7 @@ export function validate(state) {
     ok(plain(row) && validId(row.id) && !ids.has(row.id) && validError(row.error))
     ids.add(row.id)
   }
-  const cursor = n => Number.isSafeInteger(n) && n >= 0 && n <= seq
+  const cursor = n => count(n) && n <= seq
   for (const p of profiles) {
     ok(validMemory(p) && Number.isSafeInteger(p.version) && p.version > 0)
     ok(cursor(p.seen) && cursor(p.cutoff) && p.seen >= p.cutoff)
@@ -194,7 +194,7 @@ export function validate(state) {
     for (const t of b.turns) {
       ok(plain(t) && validPrompt(t.prompt) && validTime(t.at))
       if (t.activity !== undefined) {
-        const a = t.activity, count = n => Number.isSafeInteger(n) && n >= 0
+        const a = t.activity
         ok(plain(a) && ['completed', 'cancelled', 'failed'].includes(a.result) && count(a.models) && count(a.revision) && count(a.ms))
         ok(Array.isArray(a.events) && a.events.length <= 48 && a.events.every(e => plain(e) && count(e.ms) &&
           ['管家','Agent','交接'].includes(e.source) && singleLine(e.label, 200)))
@@ -227,26 +227,29 @@ export function validate(state) {
 
 export function snapshot(state, models, jobs, lookup) {
   const error = row => row.error ? { error: row.error } : {}
-  return {
-    soulTemplate,
-    bots: state.bots.map(b => ({
+  function view(b) {
+    const job = b.active && jobs?.get(b.id), messages = []
+    const progress = job && { requestId: job.requestId, preview: job.preview || '', ...job.progress?.() }
+    const activities = b.turns.some(t => t.activity) && []
+    for (const t of b.turns) {
+      messages.push({ role: 'user', text: t.prompt, at: t.at, ...(t.local && { local: true }),
+        ...(t.files && { files: structuredClone(t.files) }) })
+      if (t.seq) messages.push({ role: 'assistant', text: t.text, at: t.end,
+        ...(t.proposal && { proposal: { ...t.proposal, id: t.seq } }) })
+      if (activities && t.seq) activities.push(null)
+      if (activities) activities.push(viewActivity(t.activity, lookup) ?? null)
+    }
+    return {
       id: b.id, name: b.name, avatar: b.avatar, modelId: b.modelId, profileId: b.profileId, historyId: b.historyId ?? b.id,
-      ...(b.parentId ? { parentId: b.parentId } : {}), busy: !!b.active, ...error(b),
+      ...(b.parentId && { parentId: b.parentId }), busy: !!b.active, ...error(b),
       ...(b.source && { source: { id: b.source.id, title: b.source.title } }),
       ...(b.link && { link: { id: b.link.id, title: b.link.title } }),
-      ...(b.active && jobs?.get(b.id) && { requestId: jobs.get(b.id).requestId, preview: jobs.get(b.id).preview || '',
-        ...jobs.get(b.id).progress?.() }),
-      ...(b.turns.some(t => t.activity) && {
-        activities: b.turns.flatMap(t => [...(t.seq ? [null] : []), viewActivity(t.activity, lookup) ?? null]),
-      }),
-      messages: b.turns.flatMap(t => {
-        const out = [{ role: 'user', text: t.prompt, at: t.at, ...(t.local && { local: true }),
-          ...(t.files && { files: structuredClone(t.files) }) }]
-        if (t.seq) out.push({ role: 'assistant', text: t.text, at: t.end,
-          ...(t.proposal && { proposal: { ...t.proposal, id: t.seq } }) })
-        return out
-      }),
-    })),
+      ...progress, ...(activities && { activities }), messages,
+    }
+  }
+  return {
+    soulTemplate,
+    bots: state.bots.map(view),
     profiles: state.profiles.map(p => ({
       id: p.id, version: p.version, soul: p.soul, experience: p.experience, trivia: p.trivia, ...error(p),
       ...(p.summarizing && { summarizing: true }),
@@ -352,10 +355,7 @@ export function configure(state, b, data, models, now) {
   p.trivia = reset ? '' : data.trivia
   // A cursor, not a timestamp: a new turn may happen in the same millisecond as a reset.
   p.cutoff = p.seen = state.seq
-  delete p.due
-  delete p.summarizing
-  delete p.lastSummaryAt
-  delete p.error
+  for (const key of ['due', 'summarizing', 'lastSummaryAt', 'error']) delete p[key]
   for (const member of state.bots) {
     if (member.profileId === p.id && member.active) finish(state, member, errors.changed, undefined, now)
   }
@@ -399,8 +399,7 @@ function advance(task, now) {
   if (task.repeat === 'hourly' || task.repeat === 'interval') {
     // 固定时长按首次锚点整期推进，跨过的旧期不逐个投递。
     const step = task.repeat === 'hourly' ? hour : task.seconds * 1000
-    setNext(task, task.at + (Math.floor((now - task.at) / step) + 1) * step)
-    return
+    return setNext(task, task.at + (Math.floor((now - task.at) / step) + 1) * step)
   }
   // 日、周按本地日历推进，保持原来的钟点。
   const start = new Date(task.at)
@@ -442,10 +441,10 @@ export function cancelProposal(b, data, now) {
   updateHistory(b)
 }
 export function schedule(state, b, data, now) {
-  const { repeat, prompt, seconds } = data
   const at = checkSchedule(data, now)
+  const { repeat, seconds } = data, prompt = data.prompt.trim()
   check(state.tasks.length < 32, '定时任务已达 32 个，请先删除不需要的任务。')
-  check(!state.tasks.some(t => t.botId === b.id && t.prompt === prompt.trim() &&
+  check(!state.tasks.some(t => t.botId === b.id && t.prompt === prompt &&
     (t.at === at || (seconds !== undefined && (!t.done || b.active === t.id) && t.repeat === repeat && t.seconds === seconds))), '该定时任务已存在。')
   const fromChat = data.fromChat !== undefined
   let turn
@@ -458,14 +457,14 @@ export function schedule(state, b, data, now) {
     turn = { prompt: data.fromChat, at: now, seq: ++state.seq, local: true }
     b.turns.push(turn)
   }
-  state.tasks.push({ id: randomUUID(), botId: b.id, prompt: prompt.trim(), at, repeat,
+  state.tasks.push({ id: randomUUID(), botId: b.id, prompt, at, repeat,
     ...(seconds !== undefined && { seconds }),
     ...(repeat === 'interval' && seconds < 60 && { confirmFrequency: data.confirmFrequency }) })
   if (turn) {
     const time = new Date(at).toLocaleString('zh-CN', { hour12: false })
     delete turn.proposal
     turn.end = now
-    turn.text = '已创建定时任务 · ' + timingLabel(repeat, seconds) + ' · 首次 ' + time + '\n' + prompt.trim()
+    turn.text = '已创建定时任务 · ' + timingLabel(repeat, seconds) + ' · 首次 ' + time + '\n' + prompt
     updateHistory(b)
   }
 }
@@ -501,18 +500,21 @@ function updateHistory(b) {
     if (count > 80 || size > 96000) { b.turns.splice(0, i + 1); break }
   }
 }
-function context(bots, after, summary, scope) {
-  const pairs = bots.flatMap(b => b.turns.filter(t => t.seq > after && !t.local && t.scope === scope).map(t => ({ t, name: b.name })))
-  pairs.sort((a, b) => b.t.seq - a.t.seq)
-  const entries = []
+function context(source, after, scope) {
+  const summary = Array.isArray(source), entries = []
+  const eligible = t => t.seq > after && !t.local && t.scope === scope
+  const rows = summary ? source.flatMap(b => b.turns.filter(eligible).map(t => ({ t, name: b.name })))
+    .sort((a, b) => b.t.seq - a.t.seq) : source.turns
   let size = 0
-  for (const { t, name } of pairs) {
+  for (let i = 0; i < rows.length && entries.length < (summary ? 512 : 40); i++) {
+    const t = summary ? rows[i].t : rows[rows.length - 1 - i]
+    if (!summary && !eligible(t)) continue
     size += t.prompt.length + t.text.length
-    if (size > (summary ? 64000 : 16000) || entries.length >= (summary ? 512 : 40)) break
-    const who = summary ? { name } : {}
-    entries.unshift({ ...who, role: 'user', text: t.prompt }, { ...who, role: 'assistant', text: t.text })
+    if (size > (summary ? 64000 : 16000)) break
+    const who = summary ? { name: rows[i].name } : undefined
+    entries.push({ ...who, role: 'assistant', text: t.text }, { ...who, role: 'user', text: t.prompt })
   }
-  return entries
+  return entries.reverse()
 }
 export function ask(state, b, prompt, now, task, attachments = []) {
   if (attachments.length && typeof prompt === 'string' && !prompt.trim()) prompt = '请分析所附资料。'
@@ -531,32 +533,30 @@ export function ask(state, b, prompt, now, task, attachments = []) {
   const { soul, experience, trivia, cutoff } = getProfile(state, b)
   const source = !task && (b.link ?? b.source)
   const scope = source ? `${source.id}:${source.createdAt}` : undefined
-  const history = context([b], cutoff, false, scope)
+  const history = context(b, cutoff, scope)
   b.active = task?.id ?? 'ask'
   delete b.error
-  b.turns.push({ prompt: prompt.trim(), at: now, ...(scope && { scope }), ...(attachments.length && { files: attachments.map(({ type, name }) => ({ type, name })) }) })
+  prompt = prompt.trim()
+  b.turns.push({ prompt, at: now, ...(scope && { scope }), ...(attachments.length && { files: attachments.map(({ type, name }) => ({ type, name })) }) })
   updateHistory(b)
   return { id: b.id, method: 'answer', ...(task && { expiresAt }), input: {
-    modelId: b.modelId, name: b.name, soul, experience, trivia, history, attachments, prompt: prompt.trim(),
+    modelId: b.modelId, name: b.name, soul, experience, trivia, history, attachments, prompt,
     ...(source && { source }),
     ...(task ? { scheduled: true } : { now }),
   } }
 }
 export function finish(state, b, error, text, now, proposal, activity) {
   const result = !error ? 'completed' : [errors.cancelled, errors.stopped].includes(error) ? 'cancelled' : 'failed'
-  b.turns.at(-1).activity = activity?.snapshot(result) ?? { result, revision: 0, models: 0, events: [],
-    ms: Math.max(0, (now ?? b.turns.at(-1).at) - b.turns.at(-1).at) }
-  const task = state.tasks.find(t => t.id === b.active)
+  const turn = b.turns.at(-1), task = state.tasks.find(t => t.id === b.active)
+  turn.activity = activity?.snapshot(result) ?? { result, revision: 0, models: 0, events: [], ms: Math.max(0, (now ?? turn.at) - turn.at) }
   delete b.active
   if (task?.repeat === 'interval' && task.at <= now) advance(task, now)
   if (error) {
     if (task) task.error = error
     b.error = error
-    updateHistory(b)
-    return
+    return updateHistory(b)
   }
   if (task?.done) state.tasks.splice(state.tasks.indexOf(task), 1)
-  const turn = b.turns.at(-1)
   if (!task && proposal !== undefined) {
     const candidate = modelProposal(proposal, now)
     if (candidate) {
@@ -574,7 +574,7 @@ export function summarize(state, p) {
   const members = state.bots.filter(b => b.profileId === p.id && !b.source)
   const { modelId, name } = members.find(b => !b.parentId)
   if (!modelId) { p.error = errors.selection; delete p.due; return }
-  const entries = context(members, p.seen, true)
+  const entries = context(members, p.seen)
   p.seen = state.seq
   delete p.due
   if (!entries.length) return

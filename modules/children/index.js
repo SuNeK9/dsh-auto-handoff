@@ -346,8 +346,15 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
     }
   }
 
+  function hasPending(source) {
+    let owner
+    for (const row of claims.values()) {
+      if (row.state === 'pending' && (!source?.header || row.owner === (owner ??= ownerKey(source)))) return true
+    }
+    return false
+  }
   function guard(source, residents) {
-    if (!on() && ![...claims.values()].some(row => row.state === 'pending' && (!source?.header || row.owner === ownerKey(source)))) return
+    if (!on() && !hasPending(source)) return
     let error
     try {
       error = checkTree(ctx, source, runs, ended, [], residents)
@@ -364,7 +371,7 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
   }
 
   function status() {
-    const pending = [...claims.values()].some(row => row.state === 'pending')
+    const pending = hasPending()
     if (!on()) return { message: pending ? '子代理移植已关闭，仍有在途收尾待核实' : '子代理移植已关闭' }
     if (!active()) return { message: '子代理移植已开启，当前模式不发送子代理限额提示' + (pending ? '，仍有在途票据待结算' : '') }
     if (broken) return { message: missing }

@@ -11,22 +11,23 @@ import { randomUUID } from 'node:crypto'
 export { BotServiceError }
 
 const sessionActions = ['openSession', 'forkSession', 'pinSession', 'unpinSession', 'archiveSession', 'unarchiveSession']
+const string = description => ({ type: 'string', description })
 const uiSchema = {
   name: 'dsh_ui',
   description: '在主人发问的 DSH 窗口操作。listPanels 查主面板及当前选择。openWorkspace 打开工作区空白会话；connectWorkspace 只连接；startSession 发起新会话，不能据此断言创建完成。forkSession 返回分支编号但不切换。',
   parameters: { type: 'object', additionalProperties: false, required: ['action'], properties: {
     action: { type: 'string', enum: [...sessionActions, 'openWorkspace', 'connectWorkspace', 'startSession', 'editProject', 'archiveAllSessions',
       'pickDirectory', 'listDirectory', 'createDirectory', 'listPanels', 'selectPanel', 'toggleSidebar'] },
-    sessionId: { type: 'string', description: '目标会话 ID；默认用关联会话，未关联时用发问时的主视图。' },
-    workspaceId: { type: 'string', description: '工作区 ID（非路径）；startSession 可省略。editProject、archiveAllSessions 仅新版支持。' },
-    agentPreset: { type: 'string', description: 'openWorkspace、connectWorkspace 或 startSession 的智能体预设。' },
-    prompt: { type: 'string', description: 'startSession 的输入框草稿，不会自动发送。' },
+    sessionId: string('目标会话 ID；默认用关联会话，未关联时用发问时的主视图。'),
+    workspaceId: string('工作区 ID（非路径）；startSession 可省略。editProject、archiveAllSessions 仅新版支持。'),
+    agentPreset: string('openWorkspace、connectWorkspace 或 startSession 的智能体预设。'),
+    prompt: string('startSession 的输入框草稿，不会自动发送。'),
     clearPreviousDraft: { type: 'boolean', description: 'startSession 是否清掉原草稿。' },
     allowMigration: { type: 'boolean', description: 'forkSession 是否允许来源迁移。' },
     stopActivity: { type: 'boolean', description: 'archiveSession 是否停止目标正在执行的工作。' },
-    panelId: { type: 'string', description: 'selectPanel 使用 listPanels 返回的面板 ID；省略则返回会话。' },
-    path: { type: 'string', description: 'listDirectory 的目录（默认主目录）或 createDirectory 的父目录。' },
-    name: { type: 'string', description: 'createDirectory 的子目录名。' },
+    panelId: string('selectPanel 使用 listPanels 返回的面板 ID；省略则返回会话。'),
+    path: string('listDirectory 的目录（默认主目录）或 createDirectory 的父目录。'),
+    name: string('createDirectory 的子目录名。'),
   } },
 }
 
@@ -70,6 +71,15 @@ function windowChannel(client, signal) {
   }
 }
 
+export function queue() {
+  let tail = Promise.resolve()
+  return fn => {
+    const result = tail.then(fn)
+    tail = result.catch(() => {})
+    return result
+  }
+}
+
 // Only the owner opens/closes the KV unit. The service serializes read-modify-publish, never model calls.
 export async function createBotService(unit, model, options = {}) {
   const clock = options.clock ?? options
@@ -86,13 +96,9 @@ export async function createBotService(unit, model, options = {}) {
   const jobs = new Map()
   // 关闭开关的写盘窗口不再触发模型；若设置未能保存，恢复被暂缓的调度。
   const enabled = options.enabled ?? (() => true)
+  const ensureOpen = () => check(!closing && enabled(), '管家服务已关闭。')
   const deferred = new Map()
-  let tail = Promise.resolve()
-  function serial(fn) {
-    const result = tail.then(fn)
-    tail = result.catch(() => {})
-    return result
-  }
+  const serial = queue()
   async function save(next) {
     try { await unit.putRecord('state', 'main', next) }
     catch { throw new BotServiceError(errors.storage) }
@@ -113,47 +119,41 @@ export async function createBotService(unit, model, options = {}) {
 
   // Settle independently of provider cancellation: even a provider ignoring AbortSignal cannot hold up close().
   function request(call, ms, expiresAt) {
-    const controller = new AbortController()
-    let cancel
-    const result = new Promise(resolve => {
-      let settled = false
-      function settle(out, abort = false) {
-        if (settled) return
-        settled = true
-        clear(timer)
-        if (abort) controller.abort()
-        resolve(out)
-      }
-      const timer = later(() => settle({ timedOut: true }, true), ms)
-      cancel = () => settle({ cancelled: true }, true)
-      Promise.resolve().then(() => {
-        // 认领写盘或开关暂缓可能已耗尽本期投递窗口，不能挤到下一期前追发。
-        if (expiresAt !== undefined && now() > expiresAt) return settle({ missed: true })
-        if (!settled && enabled() && !closing) return call(controller.signal)
-      }).then(value => settle({ value }), () => settle({ failed: true }))
-    })
-    return { result, cancel }
+    const controller = new AbortController(), { promise: result, resolve } = Promise.withResolvers()
+    let settled = false
+    function settle(out, abort = false) {
+      if (settled) return
+      settled = true
+      clear(timer)
+      if (abort) controller.abort()
+      resolve(out)
+    }
+    const timer = later(() => settle({ timedOut: true }, true), ms)
+    Promise.resolve().then(() => {
+      // 认领写盘或开关暂缓可能已耗尽本期投递窗口，不能挤到下一期前追发。
+      if (expiresAt !== undefined && now() > expiresAt) return settle({ missed: true })
+      if (!settled && enabled() && !closing) return call(controller.signal)
+    }).then(value => settle({ value }), () => settle({ failed: true }))
+    return { result, cancel: () => settle({ cancelled: true }, true) }
   }
 
   // Model discovery is only for UI requests. Never query the catalog on a timer or on startup.
   function models() {
     if (cache && now() >= cache.at && now() - cache.at < 30000) return cache.models
-    if (!listing) {
-      const lookup = request(() => model.list(), 5000)
-      const result = lookup.result.then(({ value }) => {
-        const unique = new Map()
-        if (Array.isArray(value)) for (const row of value) {
-          if (singleLine(row?.id, 512) && singleLine(row.label, 512) && !blocked(row)) {
-            unique.set(row.id, { id: row.id, label: row.label, ...(row.vision === true && { vision: true }),
-              ...(validDisplayHint(row.displayHint) && { displayHint: row.displayHint }) })
-          }
-          if (unique.size === 512) break
+    if (listing) return listing.result
+    listing = request(() => model.list(), 5000)
+    listing.result = listing.result.then(({ value }) => {
+      const unique = new Map()
+      if (Array.isArray(value)) for (const row of value) {
+        if (singleLine(row?.id, 512) && singleLine(row.label, 512) && !blocked(row)) {
+          unique.set(row.id, { id: row.id, label: row.label, ...(row.vision === true && { vision: true }),
+            ...(validDisplayHint(row.displayHint) && { displayHint: row.displayHint }) })
         }
-        cache = { at: now(), models: [...unique.values()] }
-        return cache.models
-      }).finally(() => { listing = undefined })
-      listing = { result, cancel: lookup.cancel }
-    }
+        if (unique.size === 512) break
+      }
+      cache = { at: now(), models: [...unique.values()] }
+      return cache.models
+    }).finally(() => { listing = undefined })
     return listing.result
   }
 
@@ -228,16 +228,14 @@ export async function createBotService(unit, model, options = {}) {
       return serial(async () => {
         // A reset and then a second ask can reuse the same bot id. Only the exact claim may finish.
         if (closing || jobs.get(job.id) !== work) return
-        const draft = structuredClone(state)
+        let draft = structuredClone(state)
         try {
           complete(draft, job, out)
           await save(draft)
         } catch {
           // The last durable claim remains non-replayable. Release the UI in memory, without another charge.
-          const fallback = structuredClone(state)
-          complete(fallback, job, { storage: true })
-          adopt(fallback)
-          return
+          draft = structuredClone(state)
+          complete(draft, job, { storage: true })
         }
         adopt(draft)
       })
@@ -245,17 +243,15 @@ export async function createBotService(unit, model, options = {}) {
   }
   function adopt(next, job) {
     state = next
-    for (const [id, work] of jobs) {
-      if (state.bots.some(b => b.id === id && b.active) || state.profiles.some(p => p.id === id && p.summarizing)) continue
+    const active = id => state.bots.some(b => b.id === id && b.active) || state.profiles.some(p => p.id === id && p.summarizing)
+    for (const [id, work] of jobs) if (!active(id)) {
       jobs.delete(id)
       work.cancel()
     }
     if (closing) return
     if (job) deferred.set(job.id, job)
     if (enabled()) {
-      for (const [id, task] of deferred) {
-        if (state.bots.some(b => b.id === id && b.active) || state.profiles.some(p => p.id === id && p.summarizing)) launch(task)
-      }
+      for (const [id, task] of deferred) if (active(id)) launch(task)
       deferred.clear()
     }
     arm()
@@ -264,18 +260,17 @@ export async function createBotService(unit, model, options = {}) {
   // Exactly one wake-up for the nearest eligible deadline. Busy bots resume their own queue on completion.
   function nextDue() {
     let next
-    for (const t of state.tasks) {
-      if (!t.done && !findBot(state, t.botId).active && (!next || t.at < next.at)) next = { at: t.at, taskId: t.id }
-    }
-    for (const p of state.profiles) {
-      if (!p.summarizing && p.due !== undefined && (!next || p.due < next.at)) next = { at: p.due, profileId: p.id }
-    }
+    state.tasks.forEach((t, task) => {
+      if (!t.done && (!next || t.at < next.at) && !findBot(state, t.botId).active) next = { at: t.at, task }
+    })
+    state.profiles.forEach((p, profile) => {
+      if (!p.summarizing && p.due !== undefined && (!next || p.due < next.at)) next = { at: p.due, profile }
+    })
     return next
   }
-  function arm() {
+  function arm(next = nextDue()) {
     if (wake !== undefined) clear(wake)
     wake = undefined
-    const next = nextDue()
     if (!next || closing || !enabled()) return
     wake = later(() => {
       wake = undefined
@@ -286,21 +281,14 @@ export async function createBotService(unit, model, options = {}) {
     if (closing || !enabled()) return
     const next = nextDue()
     const at = now()
-    if (!next || next.at > at) { arm(); return }
-    const draft = structuredClone(state)
-    let job
-    if (next.taskId) {
-      const task = draft.tasks.find(t => t.id === next.taskId)
-      job = ask(draft, findBot(draft, task.botId), task.prompt, at, task)
-    } else {
-      job = summarize(draft, draft.profiles.find(p => p.id === next.profileId))
-    }
+    if (!next || next.at > at) return arm(next)
+    const draft = structuredClone(state), task = next.task !== undefined && draft.tasks[next.task]
+    let job = task ? ask(draft, findBot(draft, task.botId), task.prompt, at, task) : summarize(draft, draft.profiles[next.profile])
     // Advance the occurrence/cursor on disk BEFORE dispatch. A crash may skip it, but cannot bill it twice.
     try { await save(draft) }
     catch {
       if (job) complete(draft, job, { storage: true })
-      adopt(draft)
-      return
+      job = undefined
     }
     adopt(draft, job)
   }
@@ -308,7 +296,7 @@ export async function createBotService(unit, model, options = {}) {
   // 删除回执来自宿主内调用，绝不把清理操作作为客户端 API 暴露。
   function prune(ids, confirmed = false) {
     return serial(async () => {
-      if (closing) return
+      if (closing || !state.bots.some(b => b.source || b.link)) return
       const sources = new Set(state.bots.flatMap(b => [b.source?.id, b.link?.id]).filter(id => id && (!ids || ids.includes(id))))
       const gone = new Set()
       for (const id of sources) {
@@ -325,62 +313,65 @@ export async function createBotService(unit, model, options = {}) {
 
   async function run(input) {
     try {
-      check(!closing && enabled(), '管家服务已关闭。')
+      ensureOpen()
       check(input && typeof input === 'object' && !Array.isArray(input), '请求格式错误。')
-      const data = structuredClone(input)
-      if (data.action === 'badge' || data.action === 'state') await prune()
-      if (data.action === 'badge') return await serial(() => {
-        check(!closing && enabled(), '管家服务已关闭。')
+      const data = structuredClone(input), { action, botId, sessionId } = data
+      if (action === 'badge' || action === 'state') await prune()
+      if (action === 'badge') return await serial(() => {
+        ensureOpen()
         const { name, avatar } = state.bots[0]
         return { name, avatar, roster: state.bots.map(({ id, name, parentId, source, link }) => ({ id, name, ...(parentId && { parentId }),
           ...(source && { source: { id: source.id } }), ...(link && { link: { id: link.id } }) })) }
       })
-      if (data.action === 'image') {
+      if (action === 'image') {
         // 只允许读取本身份问题中由 DSH 实际接纳过的图片，不直接接受外部 ref。
-        const lookup = () => findBot(state, data.botId).turns.flatMap(t => t.files ?? [])
-          .find(f => f.ref && f.ref.attachmentId === data.imageId)?.ref
+        function lookup() {
+          for (const t of findBot(state, botId).turns) if (t.files) {
+            for (const f of t.files) if (f.ref && f.ref.attachmentId === data.imageId) return f.ref
+          }
+        }
         const ref = await serial(lookup)
-        check(!closing && enabled(), '管家服务已关闭。')
+        ensureOpen()
         check(ref && validImage(ref), '图片已不可用。')
         const url = await model.image(structuredClone(ref))
         check(!closing && enabled() && await serial(lookup), '图片已不可用。')
         return { url }
       }
-      if (data.action === 'progress' || data.action === 'uiResult') return await serial(() => {
-        const work = jobs.get(data.botId)
+      if (action === 'progress' || action === 'uiResult') return await serial(() => {
+        const work = jobs.get(botId)
         const current = work && work.requestId === data.requestId && !closing && enabled()
-        if (data.action === 'uiResult') return { accepted: !!(current && work.channel?.finish(data)) }
-        if (!current || !findBot(state, data.botId).active) return { busy: false }
+        if (action === 'uiResult') return { accepted: !!(current && work.channel?.finish(data)) }
+        if (!current || !findBot(state, botId).active) return { busy: false }
         const ui = work.channel?.take(data.client)
         return { busy: true, preview: work.preview || '', ...work.progress(), ...(ui && { ui }) }
       })
       let source
-      if (data.action === 'sessionAssistant' || (data.action === 'ask' && data.sessionId !== undefined)) {
-        check(validSourceId(data.sessionId), '会话编号无效。')
-        try { source = await model.source(data.sessionId, data.action === 'ask' ? '' : data.displayTitle, AbortSignal.timeout(8000)) }
+      if (action === 'sessionAssistant' || (action === 'ask' && sessionId !== undefined)) {
+        check(validSourceId(sessionId), '会话编号无效。')
+        try { source = await model.source(sessionId, action === 'ask' ? '' : data.displayTitle, AbortSignal.timeout(8000)) }
         catch { throw new BotServiceError(errors.source) }
       }
-      if (data.action === 'schedule') checkSchedule(data, now())
-      if (data.action === 'state' && data.reload === true) cache = undefined
+      if (action === 'schedule') checkSchedule(data, now())
+      if (action === 'state' && data.reload === true) cache = undefined
       // 旧客户端尚未携带版本时，也不能让清空前已到达、仍在等待目录的提问或回执落进新聊天。
-      if ((data.action === 'ask' || (data.action === 'schedule' && data.fromChat !== undefined)) && data.historyId === undefined) {
-        const current = findBot(state, data.botId)
+      if ((action === 'ask' || (action === 'schedule' && data.fromChat !== undefined)) && data.historyId === undefined) {
+        const current = findBot(state, botId)
         data.historyId = current.historyId ?? current.id
       }
-      const local = ['unschedule', 'cancelProposal', 'stop', 'reset', 'clearHistory', 'deleteBot', 'unlink'].includes(data.action)
+      const local = ['unschedule', 'cancelProposal', 'stop', 'reset', 'clearHistory', 'deleteBot', 'unlink'].includes(action)
       const choices = local ? cache?.models ?? [] : await models()
       return await serial(async () => {
-        check(!closing && enabled(), '管家服务已关闭。')
-        if (data.action === 'state') return snapshot(state, choices, jobs, model.handoffState)
+        ensureOpen()
+        if (action === 'state') return snapshot(state, choices, jobs, model.handoffState)
         if (source && typeof model.gone === 'function') {
           try { check(!await model.gone(source.id), errors.source) }
           catch { throw new BotServiceError(errors.source) }
-          check(!closing && enabled(), '管家服务已关闭。')
+          ensureOpen()
         }
         const draft = structuredClone(state)
-        const bot = () => findBot(draft, data.botId)
+        const bot = () => findBot(draft, botId)
         let job
-        switch (data.action) {
+        switch (action) {
           case 'sessionAssistant': sessionAssistant(draft, source); break
           case 'unlink': {
             const b = bot()
@@ -396,8 +387,8 @@ export async function createBotService(unit, model, options = {}) {
             const b = bot(), selection = choices.find(m => m.id === b.modelId)
             check(selection, errors.selection)
             // 聊天建定时由 schedule 先去重再核对历史，重复确认时应明确告知任务已存在。
-            if (data.action === 'ask' && !b.active) checkHistory(b, data.historyId)
-            if (data.action === 'schedule') schedule(draft, b, data, now())
+            if (action === 'ask' && !b.active) checkHistory(b, data.historyId)
+            if (action === 'schedule') schedule(draft, b, data, now())
             else {
               if (source) linkSession(b, source)
               if (b.source || b.link) check(data.modelId === b.modelId, '管家模型已变化，请刷新并核对后再发送。')
