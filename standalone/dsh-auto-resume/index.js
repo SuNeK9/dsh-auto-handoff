@@ -1,0 +1,122 @@
+import { createResumeState, installResume, resumeLines, matchesModel } from './resume.js'
+import { createProgress, isAstra, automationDefaults, initialAutomation, resumeModels } from './core.js'
+import { installSidebar } from './sidebar.js'
+
+export const name = 'local-auto-resume'
+// 桌面版的压缩引擎可能仅存在于各个原生预设内，不能依赖根 compaction 服务。
+export const inject = ['llm', 'sessions', 'agents', 'sessionProjections', 'tokenMeter', 'connection', 'storage', 'storage.backend.json']
+const positive = n => Number.isSafeInteger(n) && n > 0
+const reply = (body, status = 200) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
+const error = (message, status = 400) => reply({ error: message }, status)
+const runtime = ({ enabled, provider, model, stepLimit, tokenLimit }) => ({
+  mode: enabled ? 'resume' : 'off', provider, model, stepLimit, tokenLimit,
+})
+
+function selected(ctx, agent) {
+  const current = agent.model?.current?.()
+  if (current) return current
+  // 0.2 的下次选模由会话控制器投影，可能不同于上一轮的请求头。
+  const p = ctx.sessionProjections
+  const row = (p.getProjections ?? p.snapshot).call(p, agent.session, ['modelSelection']).values?.modelSelection
+  return row?.next ?? row?.lastUsed ?? agent.session.requestHeader?.()?.config ??
+    ctx.get('agentDefaultModel')?.currentSelection?.() ?? agent.options
+}
+
+export async function apply(ctx, config = {}) {
+  // 沿用独立版 v1 的 settings.current；单会话偏好另存同表，不改变旧版设置结构。
+  const unit = await ctx.storage.backend.get('json').kv.open({
+    name: 'local_auto_resume', version: 1, tables: ['settings'], hasGlobal: false,
+  })
+  let writes = Promise.resolve()
+  ctx.effect(() => async () => { await writes; await unit.close() })
+  const { tables: { settings: records } } = await unit.loadAll()
+  const initial = config.provider && config.model ? config : initialAutomation
+  let settings = { enabled: true, provider: initial.provider, model: initial.model, ...automationDefaults,
+    minimumSteps: 16, minimumTurns: 1, ...records.current }
+  const sidebar = await installSidebar(ctx, () => settings)
+  let automation = runtime(settings)
+  const sessions = { resumeCounters: createProgress() }
+  const resume = createResumeState()
+  const controls = {
+    enabled: id => records[`session_${id}`]?.enabled !== false,
+    revision: id => records[`session_${id}`]?.revision ?? 0,
+  }
+  installResume(ctx, sessions, controls, { automation: () => automation }, resume)
+
+  const status = () => ({ settings, last: resume.last, available: resume.available })
+  async function preferences(body) {
+    const choices = await resumeModels(ctx.llm)
+    if (body.action === 'save') {
+      const { enabled, provider, model, tokenLimit, stepLimit,
+        minimumSteps = settings.minimumSteps, minimumTurns = settings.minimumTurns } = body.settings ?? {}
+      if (typeof enabled !== 'boolean' || ![tokenLimit, stepLimit, minimumSteps, minimumTurns].every(positive)) {
+        return error('开关必须为布尔值，上下文、步数和轮次阈值都需要填写正整数。')
+      }
+      const choice = choices.find(item => item.provider === provider && item.model === model)
+      if (enabled && !choice) return error('请选择可用的压缩模型，不能使用 6.3 Astra 或 Neon 系列。')
+      if (enabled && !resume.available) return error('当前宿主没有可用的续接服务。', 409)
+      const next = { enabled, tokenLimit, stepLimit, minimumSteps, minimumTurns,
+        provider: choice?.provider ?? settings.provider, model: choice?.model ?? settings.model }
+      await unit.putRecord('settings', 'current', next)
+      settings = next
+      // 单独调整侧栏达标线不应取消正在生成的续接摘要。
+      const changed = runtime(settings)
+      if (Object.keys(changed).some(key => changed[key] !== automation[key])) automation = changed
+    }
+    return reply({ ...status(), choices, defaults: automationDefaults })
+  }
+
+  async function sessionStatus({ action, sessionId, enabled }) {
+    const change = action === 'setAuto'
+    if (change && typeof enabled !== 'boolean') return error('请指定本会话自动续接开关值。')
+    const session = ctx.sessions.get(sessionId), agent = ctx.agents.get(sessionId)
+    const main = session && agent?.session === session && !session.header.delegationDepth && !['subagent', 'side'].includes(session.header.origin)
+    const route = main && selected(ctx, agent)
+    // ID 和显示名共用一次查询。Neon High 可显示早期红框，但续接仍仅限 Astra。
+    let astra = false
+    const lightModel = !!(route?.provider && route.model && await matchesModel(ctx.llm, sessions, route, name => {
+      astra = isAstra(name)
+      return astra || /(?:^|[^a-z0-9_-])gemini[- ]4[- ]neon[- ]high(?![a-z0-9_-])/i.test(name)
+    }))
+    const eligible = astra && !!resume.ready?.(agent)
+    if (change) {
+      if (!eligible) return error('仅可设置当前预设支持续接的在线 6.3 Astra 主会话。', 409)
+      const current = selected(ctx, agent)
+      if (ctx.agents.get(sessionId) !== agent || current?.provider !== route.provider || current?.model !== route.model) {
+        return error('会话或模型已变化，请刷新后重试。', 409)
+      }
+      if (controls.enabled(sessionId) !== enabled) {
+        const key = `session_${sessionId}`, value = { enabled, revision: controls.revision(sessionId) + 1 }
+        await unit.putRecord('settings', key, value)
+        records[key] = value
+      }
+    }
+    const progress = session ? sessions.resumeProgress(session) : { steps: null, totalSteps: null, turns: null, stepLimit: settings.stepLimit }
+    const { minimumSteps, minimumTurns } = settings
+    return reply({ sessionId, enabled: controls.enabled(sessionId), eligible, lightModel, active: settings.enabled, progress, minimumSteps, minimumTurns })
+  }
+
+  async function handle(request) {
+    const body = await request.json().catch(() => null)
+    const { action, sessionId } = body ?? {}
+    try {
+      if (typeof action !== 'string') return error('无效的自动续接操作。')
+      if (action.startsWith('sidebar')) return await sidebar(body)
+      if (action === 'status' && sessionId === undefined) return reply(status())
+      if (action === 'read') return await preferences(body)
+      if (action !== 'save') {
+        if (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(sessionId)) return error('会话标识无效。')
+        if (action === 'resumeLines') return reply({ sessionId, ids: await resumeLines(ctx, sessionId, sessions.resumeCounters) })
+        if (action === 'status') return await sessionStatus(body)
+        if (action !== 'setAuto') return error('无效的自动续接操作。')
+      }
+      // JSON 后端每次发布整个单元，设置和底栏写入需要共用一条提交队列。
+      const result = writes.then(() => action === 'save' ? preferences(body) : sessionStatus(body))
+      writes = result.catch(() => {})
+      return await result
+    } catch (e) { return error(String(e?.message || '自动续接服务暂不可用。'), 503) }
+  }
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: '/api/auto-resume', methods: ['POST'], requestBody: 'buffered', fetch: handle,
+  }), '自动续接')
+}

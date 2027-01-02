@@ -1,0 +1,6 @@
+- insert:
+    - id: local-auto-resume
+      name: '@local/dsh-auto-resume'
+      config:
+        provider: m
+        model: group/free
