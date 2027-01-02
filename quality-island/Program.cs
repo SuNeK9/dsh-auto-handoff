@@ -263,13 +263,10 @@ namespace QualityIsland
                     island.UpdateUsage(amount);
                     updateTitle();
                 })));
-            QualityFeed feed = null;
-            feed = new QualityFeed(options.QualityUrl(sources), options.StatusUrl(sources),
-                options.model, options.AuthFiles(sources),
-                sample => Dispatcher.BeginInvoke(new Action(() => {
-                    island.NeedsLogin = sample == null && feed.NeedsLogin;
+            Action<Sample, string> showQuality = (sample, notice) => Dispatcher.BeginInvoke(new Action(() => {
+                    island.AuthNotice = notice;
                     island.Update(sample);
-                    if (sample == null) quality = island.NeedsLogin ? "质量接口 401 · 请更新账号授权" : "等待重新连接";
+                    if (sample == null) quality = notice ?? "等待重新连接";
                     else
                     {
                         quality = string.Format("质量通过率 {0}  合格/已判会话 {1}/{2}  未通过 {3}  判定中 {4}  {5:HH:mm:ss}",
@@ -280,7 +277,11 @@ namespace QualityIsland
                             quality += "  " + (tier.label ?? tier.tier) + "档 1h降智率 " + Rate(tier.degraded_1h_pct);
                     }
                     updateTitle();
-                })), async index => await usage.Sample(index).ConfigureAwait(false));
+                }));
+            QualityFeed feed = null;
+            feed = new QualityFeed(options.QualityUrl(sources), options.StatusUrl(sources),
+                options.model, options.AuthFiles(sources),
+                sample => showQuality(sample, feed.AuthNotice), async index => await usage.Sample(index).ConfigureAwait(false));
             island.RefreshChanged += feed.Interval;
             island.RefreshChanged += value => activity.SetActive(value > 0);
             SystemEvents.DisplaySettingsChanged += Reposition;

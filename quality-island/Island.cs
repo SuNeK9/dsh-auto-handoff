@@ -56,7 +56,7 @@ namespace QualityIsland
         string synced;
         double lastGood = -1, statusStart = -5;
         bool failed;
-        internal bool NeedsLogin;
+        internal string AuthNotice;
 
         public Island()
         {
@@ -153,8 +153,9 @@ namespace QualityIsland
                 : pinned ? "Alt+单击收起" : "单击固定";
             if (failed || synced == null)
             {
-                string info = NeedsLogin ? "质量接口 401 · 请更新账号授权" : failed
-                    ? (synced == null ? "暂未连接" : "上次同步 " + synced) + "   ·   正在重试" : "正在同步…";
+                string info = failed
+                    ? AuthNotice ?? ((synced == null ? "暂未连接" : "上次同步 " + synced) + "   ·   正在重试")
+                    : "正在同步…";
                 var status = Art.Text(info, 16, failed ? Art.Amber : FooterInk, true);
                 Art.Center(dc, status, center, 14);
             }

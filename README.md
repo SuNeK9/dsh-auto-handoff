@@ -5,7 +5,7 @@
 
 # 老Mon插件
 
-**[下载质量灵动岛（Windows）](<downloads/质量灵动岛.zip?raw=true>)** · 鼠标移到屏幕顶部，查看质量通过率、档位、近一小时降智率、并发和总消费。单号读取接口通过率，双号按有效贡献金额与已评估金额合计。并发栏的「最高」是近 3 分钟在线会话数。桌面程序直接请求 API，无需浏览器或 Python。双号默认每隔 2.5 秒交替刷新，右键可调整。[配置与使用](<quality-island/>)
+**[下载质量灵动岛（Windows）](<downloads/质量灵动岛.zip?raw=true>)** · 鼠标移到屏幕顶部，查看质量通过率、档位、近一小时降智率、并发和总消费。单号读取接口通过率，双号按有效贡献金额与已评估金额合计。并发栏的「最高」是近 3 分钟在线会话数。桌面程序直接请求 API，无需浏览器或 Python。质量接口须支持独立客户端访问；授权被拒时底栏会标出返回 401 的账号。双号默认每隔 2.5 秒交替刷新，右键可调整。[配置与使用](<quality-island/>)
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/232e1b1e1ba560eda1e2b82688299cb77621a6bd/assets/quality-island.png" width="932" alt="质量灵动岛固定展开：S+S 双号合计、质量通过率、降智率、五栏数据和美元总消费">

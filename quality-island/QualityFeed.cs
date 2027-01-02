@@ -59,10 +59,12 @@ namespace QualityIsland
         sealed class Profile { public Login ls { get; set; } }
         sealed class Login { public string auth_token { get; set; } }
 
+        sealed class Http401Exception : Exception { }
+
         sealed class Slot
         {
             internal string file;
-            internal bool reading;
+            internal bool reading, unauthorized;
             internal Summary data;
             DateTime stamp;
             long length;
@@ -87,7 +89,23 @@ namespace QualityIsland
 
         static readonly string[] Priority = { "S", "A", "B", "C", "D", "NEW" };
         readonly HttpClient client = ApiHttp.Create(8);
-        internal bool NeedsLogin { get; private set; }
+        internal string AuthNotice { get; private set; }
+        internal bool NeedsLogin { get { return AuthNotice != null; } }
+
+        string DescribeUnauthorized()
+        {
+            int index = Array.FindIndex(slots, s => s.unauthorized);
+            if (index < 0) return null;
+            const string prefix = "质量接口 401 · ";
+            if (slots.Length == 1) return prefix + "授权未通过";
+            if (slots.Length == 2 && slots[0].unauthorized && slots[1].unauthorized)
+                return prefix + "两个账号均未通过授权";
+            var accounts = new List<string>();
+            for (int i = index; i < slots.Length; i++)
+                if (slots[i].unauthorized) accounts.Add((i + 1).ToString());
+            return prefix + "账号 " + string.Join("、", accounts) + " 授权未通过";
+        }
+
         readonly string qualityUrl, statusUrl, model;
         readonly Slot[] slots;
         readonly Action<Sample> publish;
@@ -154,7 +172,7 @@ namespace QualityIsland
                 if (token != null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 using (var response = await client.SendAsync(request, cancel).ConfigureAwait(false))
                 {
-                    if (response.StatusCode == HttpStatusCode.Unauthorized) throw new System.Security.Authentication.AuthenticationException();
+                    if (response.StatusCode == HttpStatusCode.Unauthorized) throw new Http401Exception();
                     response.EnsureSuccessStatusCode();
                     var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                     return new JavaScriptSerializer().Deserialize<T>(text);
@@ -189,7 +207,7 @@ namespace QualityIsland
                 if (data != null && data.summary != null && data.summary.passed.HasValue && data.summary.judged.HasValue)
                     summary = data.summary;
             }
-            catch (System.Security.Authentication.AuthenticationException) { unauthorized = true; }
+            catch (Http401Exception) { unauthorized = true; }
             catch (Exception e) { Debug.WriteLine(e.Message); }
             var tiers = pending == null ? null : await pending.ConfigureAwait(false);
             lock (sync)
@@ -198,13 +216,15 @@ namespace QualityIsland
                 if (closed) return;
                 if (refreshStatus) statuses = tiers;
                 slot.data = summary;
+                slot.unauthorized = unauthorized;
                 if (step == 0) return;
-                if (summary == null) { NeedsLogin = unauthorized; publish(null); return; }
-                if (Array.TrueForAll(slots, item => item.data != null))
-                {
-                    NeedsLogin = false;
+                // The other account may still be offline when an authorization recovers.
+                string previous = AuthNotice;
+                AuthNotice = DescribeUnauthorized();
+                if (summary != null && Array.TrueForAll(slots, item => item.data != null))
                     publish(Combine());
-                }
+                else if (summary == null || AuthNotice != previous)
+                    publish(null);
             }
         }
 
