@@ -2,6 +2,7 @@ import { createResumeState, installResume, resumeLines, matchesModel } from './r
 import { createProgress, isAstra, automationDefaults, initialAutomation, resumeModels } from './core.js'
 import { installChildDeletion } from './delete.js'
 import { installSidebar } from './sidebar.js'
+import { createModelNames, installAstraImages } from './images.js'
 import { installUpdater } from './updater.js'
 
 export const name = 'local-auto-resume'
@@ -46,7 +47,8 @@ export async function apply(ctx, config = {}) {
     minimumSteps: 16, minimumTurns: 1, ...saved }
   const sidebar = await installSidebar(ctx, () => settings)
   let automation = runtime(settings)
-  const sessions = { resumeCounters: createProgress() }
+  const sessions = { resumeCounters: createProgress(), ...createModelNames(ctx) }
+  installAstraImages(ctx, sessions)
   const resume = createResumeState()
   const controls = {
     enabled: id => records[`session_${id}`]?.enabled !== false,

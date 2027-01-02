@@ -11,9 +11,9 @@
   <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/44df9acd20a2aeb65098d78953b9bb0dcd36cd93/assets/quality-island-settings.png" width="326" alt="灵动岛右键设置：固定展开、四项数值滚轮、玻璃色盘、预设色块和透明度滑杆">
 </p>
 
-**[下载完整版 1.5.11](<downloads/老Mon正式版.zip?raw=true>)** · **[下载自动续接独立版 1.5.11](<downloads/自动续接独立版.zip?raw=true>)** · [DIY 入口](<#diy-插件>) · [版本与校验清单](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases) · [完整版安装](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)
+**[下载完整版 1.5.11](<downloads/老Mon正式版.zip?raw=true>)** · **[下载自动续接独立版 1.5.12](<downloads/自动续接独立版.zip?raw=true>)** · [DIY 入口](<#diy-插件>) · [版本与校验清单](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases) · [完整版安装](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)
 
-两版选一个即可。只需要续接、列表和灯效，选 **[独立版](<standalone/dsh-auto-resume/>)**；需要 DIY，选完整版。
+两版选一个即可。只需要续接、图片转路径、列表和灯效，选 **[独立版](<standalone/dsh-auto-resume/>)**；需要 DIY，选完整版。
 
 **1.5.11 首次设置**：新安装并启用后直接弹出设置窗口，填写上下文阈值、续接轮数和压缩模型。默认 230000 tokens、95 轮。续接轮数分别核对本段步数和助手消息条数，不是「用户轮数至少」。保存或跳过后不再弹窗，已有设置继续沿用。
 
@@ -33,10 +33,11 @@
 
 ## 自动续接独立版
 
-**[下载自动续接独立版 1.5.11](<downloads/自动续接独立版.zip?raw=true>)** · [独立版源码与使用说明](<standalone/dsh-auto-resume/>) · [通用续接核心](<standalone/dsh-auto-resume/core.js>) · [SHA-256](<downloads/dsh-auto-resume-1.5.11.sha256.txt>)
+**[下载自动续接独立版 1.5.12](<downloads/自动续接独立版.zip?raw=true>)** · [独立版源码与使用说明](<standalone/dsh-auto-resume/>) · [通用续接核心](<standalone/dsh-auto-resume/core.js>) · [SHA-256](<downloads/dsh-auto-resume-1.5.12.sha256.txt>)
 
 将独立版 ZIP 解压到固定位置，选择「插件 → 添加插件」，填写本机解压后的 `dsh-auto-resume` 目录路径。安装后保留这个目录。启用后首次弹窗可直接选压缩模型，以后在 **设置 → 自动续接** 修改。压缩模型可选文本模型，不含 6.3 Astra 和 Neon 系列。主会话和各级子代理独立续接。
 
+- **1.5.12 新增图片转路径**：使用 6.3 Astra 或 Gemini 4 Neon High 时，照常粘贴或拖入图片即可。发送时按图文顺序提供只读路径，沿用会话已有的读图功能。聊天里仍显示原图，关闭自动续接后也能用。
 - **达标和排序**：默认至少 16 步、1 轮，可分别调整。已完成且达标的子代理排到同一父级列表末尾。侧栏红绿交替时，悬停可查谁还差几步、几轮。
 - **窗口与输入区**：保留红绿框、流星、数码方块、侧栏灯效、玻璃映光和子窗口蓝色波浪。减少动态开关默认关闭，不跟随 Windows。
 - **会话列表和统计**：平滑滚动，连续切换时合并底栏查询。统计栏显示轮数、累计步数、本段步数和 tok/s。绿色分界线标记每次成功续接。
@@ -154,11 +155,13 @@
 ## 版本与下载
 
 - [老Mon完整版 1.5.11](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases/tag/v1.5.11) · [完整版 SHA-256 清单](<downloads/full-1.5.11.sha256.md>)
-- [自动续接独立版 1.5.11](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases/tag/resume-v1.5.11) · [独立版 SHA-256 清单](<downloads/dsh-auto-resume-1.5.11.sha256.txt>)
+- [自动续接独立版 1.5.12](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases/tag/resume-v1.5.12) · [独立版 SHA-256 清单](<downloads/dsh-auto-resume-1.5.12.sha256.txt>)
 
 安装时下载对应的插件 ZIP 即可。GitHub 自动生成的 Source code 是整仓快照。完整版附带未修改的 7-Zip 26.06（x64），[对应源码](<downloads/7z2606-src.7z?raw=true>)和[补充许可声明](<downloads/third-party-notices-1.5.11.txt>)可单独下载。
 
 ## 验证范围
+
+独立版 1.5.12 在 DSH 0.2、0.3、0.4 上离线验证了模型匹配、用户图片转路径和原生读图工具回包。专项还覆盖多图顺序、无效附件、失败重试和续接摘要不含图片二进制。
 
 1.5.11 离线专项覆盖两版首次安装弹窗、保存和跳过、升级时沿用配置，以及完整与独立版的更新通道、下载校验和原位安装。开发用测试和打包工具不随安装包分发。
 
