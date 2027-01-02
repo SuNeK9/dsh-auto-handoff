@@ -1,4 +1,4 @@
-import { createModelNames, createResumeState, installResume, resumeLines, matchesModel } from './resume.js'
+import { createCompressionStats, createModelNames, createResumeState, installResume, resumeLines, matchesModel } from './resume.js'
 import { createProgress, isAstra, automationDefaults, initialAutomation, resumeModels } from './core.js'
 import { installChildDeletion } from './delete.js'
 import { installSidebar } from './sidebar.js'
@@ -30,9 +30,11 @@ export async function apply(ctx, config = {}) {
   const unit = await ctx.storage.backend.get('json').kv.open({
     name: 'local_auto_resume', version: 1, tables: ['settings', 'deleted_children'], hasGlobal: false,
   })
-  let writes = Promise.resolve()
-  ctx.effect(() => async () => { await writes; await unit.close() })
+  let writes = Promise.resolve(), compressionStats
+  ctx.effect(() => async () => { compressionStats?.close(); await writes; await unit.close() })
   const { tables: { settings: records, deleted_children } } = await unit.loadAll()
+  compressionStats = createCompressionStats(ctx, records.compressionStats,
+    row => enqueue(() => unit.putRecord('settings', 'compressionStats', row)))
   function enqueue(commit) {
     const result = writes.then(commit)
     writes = result.catch(() => {})
@@ -44,7 +46,7 @@ export async function apply(ctx, config = {}) {
   const { setupPending, ...saved } = records.current ?? {}
   let needsSetup = records.setup?.dismissed !== true && (!Object.hasOwn(records, 'current') || setupPending === true)
   let settings = { enabled: true, provider: initial.provider, model: initial.model, ...automationDefaults,
-    minimumSteps: 16, minimumTurns: 1, ...saved }
+    minimumSteps: 16, minimumTurns: 1, ...saved, blockNested63: saved.blockNested63 !== false }
   const sidebar = await installSidebar(ctx, () => settings)
   let automation = runtime(settings)
   const sessions = { resumeCounters: createProgress(), ...createModelNames(ctx) }
@@ -54,10 +56,14 @@ export async function apply(ctx, config = {}) {
     enabled: id => records[`session_${id}`]?.enabled !== false,
     revision: id => records[`session_${id}`]?.revision ?? 0,
   }
-  installResume(ctx, sessions, controls, { automation: () => automation }, resume)
+  installResume(ctx, sessions, controls, {
+    compressionStats, automation: () => automation,
+    enabled: key => settings[key] === true,
+  }, resume)
 
   const updateStatus = installUpdater(ctx, import.meta.url)
-  const status = () => ({ settings, last: resume.last, available: resume.available, needsSetup, updateStatus: updateStatus() })
+  const status = () => ({ settings, last: resume.last, available: resume.available, needsSetup,
+    ...compressionStats.snapshot(), updateStatus: updateStatus() })
   async function dismissSetup() {
     if (needsSetup) {
       await unit.putRecord('settings', 'setup', { dismissed: true })
@@ -65,28 +71,37 @@ export async function apply(ctx, config = {}) {
     }
     return reply(status())
   }
+  async function persist(next, pending, nextAutomation = automation) {
+    await unit.putRecord('settings', 'current', pending ? { ...next, setupPending: true } : next)
+    settings = next
+    needsSetup = pending
+    automation = nextAutomation
+  }
+  async function setBlockNested63({ blockNested63 }) {
+    if (typeof blockNested63 !== 'boolean') return error('请指定禁止 6.3 嵌套子代理的开关值。')
+    if (blockNested63 !== settings.blockNested63) await persist({ ...settings, blockNested63 }, needsSetup)
+    return reply(status())
+  }
   async function preferences(body) {
+    if (body.action === 'read') void compressionStats.start()
     const choices = await resumeModels(ctx.llm)
     if (body.action === 'save') {
-      const { enabled, provider, model, tokenLimit, stepLimit,
+      const { enabled, provider, model, tokenLimit, stepLimit, blockNested63 = settings.blockNested63,
         minimumSteps = settings.minimumSteps, minimumTurns = settings.minimumTurns } = body.settings ?? {}
-      if (typeof enabled !== 'boolean' || ![tokenLimit, stepLimit, minimumSteps, minimumTurns].every(positive)) {
+      if (typeof enabled !== 'boolean' || typeof blockNested63 !== 'boolean' || ![tokenLimit, stepLimit, minimumSteps, minimumTurns].every(positive)) {
         return error('开关必须为布尔值，上下文、步数和轮次阈值都需要填写正整数。')
       }
       const choice = choices.find(item => item.provider === provider && item.model === model)
       if (enabled && !choice) return error('请选择可用的压缩模型，不能使用 6.3 Astra 或 Neon 系列。')
       if (enabled && !resume.available) return error('当前宿主没有可用的续接服务。', 409)
-      const next = { enabled, tokenLimit, stepLimit, minimumSteps, minimumTurns,
+      const next = { enabled, blockNested63, tokenLimit, stepLimit, minimumSteps, minimumTurns,
         provider: choice?.provider ?? settings.provider, model: choice?.model ?? settings.model }
       const nextAutomation = runtime(next)
       const changed = Object.keys(nextAutomation).some(key => nextAutomation[key] !== automation[key])
-      // 原面板整表提交。只改达标线不算确认续接；确认原样默认值则算。
-      const pending = needsSetup && !changed && (minimumSteps !== settings.minimumSteps || minimumTurns !== settings.minimumTurns)
-      await unit.putRecord('settings', 'current', pending ? { ...next, setupPending: true } : next)
-      settings = next
-      needsSetup = pending
-      // 单独调整侧栏达标线不应取消正在生成的续接摘要。
-      if (changed) automation = nextAutomation
+      // 只改达标线或派发开关不算确认续接，也不取消正在生成的摘要。
+      const pending = needsSetup && !changed && (minimumSteps !== settings.minimumSteps ||
+        minimumTurns !== settings.minimumTurns || blockNested63 !== settings.blockNested63)
+      await persist(next, pending, changed ? nextAutomation : automation)
     }
     return reply({ ...status(), choices, defaults: automationDefaults })
   }
@@ -130,6 +145,7 @@ export async function apply(ctx, config = {}) {
       if (action === 'status' && sessionId === undefined) return reply(status())
       if (action === 'read') return await preferences(body)
       if (action === 'dismissSetup') return await enqueue(dismissSetup)
+      if (action === 'setBlockNested63') return await enqueue(() => setBlockNested63(body))
       if (action !== 'save') {
         if (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(sessionId)) return error('会话标识无效。')
         if (action === 'deleteSubagent') {

@@ -10,7 +10,7 @@ import { installUpdater } from './modules/resume/updater.js'
 import { Relay, changedSinceCompletion, limits, metrics, trigger } from './relay.js'
 import { installChildDeletion } from './modules/children/delete.js'
 import { installOwnership } from './modules/children/transfer.js'
-import { createSessions, installReceiptStream } from './sessions.js'
+import { createHistorySearch, createSessions, installReceiptStream } from './sessions.js'
 import { sourceRevision, retireSource, deletionEndpoint, createDeleteReservations } from './maintenance.js'
 
 export const name = 'local-auto-handoff'
@@ -35,6 +35,7 @@ export function snapshot(projections, session) {
 }
 
 export function endpoint(ctx, sessions, relay, reservations, shortfall = createSidebarCheck(ctx).check) {
+  const searchHistory = createHistorySearch(ctx, relay)
   // DSH's exact Fetch routes are owner-only. This is deliberately a user
   // control, not a model tool for authorizing additional sessions.
   return async request => {
@@ -49,6 +50,20 @@ export function endpoint(ctx, sessions, relay, reservations, shortfall = createS
       data = JSON.parse(body)
     } catch { return reply({ error: '请求格式错误' }, 400) }
     const { sessionId, action, owner, active } = data ?? {}
+    if (action === 'searchHistory') {
+      if (relay.closed) return unloading()
+      const { scope, query } = data
+      if (typeof query !== 'string' || !['current', 'global'].includes(scope) ||
+          ((scope === 'current' || sessionId != null) && !validId(sessionId))) return reply({ error: '搜索参数无效' }, 400)
+      if (!query.trim()) return reply({ ok: true, hits: [] })
+      try {
+        const page = await searchHistory({ ...data, query: query.trim() }, request.signal)
+        return page ? reply(page) : reply({ error: '搜索已过期，请重新搜索' }, 400)
+      } catch {
+        if (relay.closed) return unloading()
+        return request.signal.aborted ? reply({ error: '搜索已取消' }, 499) : reply({ error: '会话历史暂时不可用' }, 503)
+      }
+    }
     // 分界线属于历史消息，不跟随当前的自动模式、选模或窗口开关。
     if (action === 'resumeLines') {
       if (relay.closed) return unloading()

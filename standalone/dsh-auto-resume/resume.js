@@ -80,15 +80,19 @@ export function compactionFor(ctx, agent) {
 }
 
 // 聊天窗口可能仅加载最后一页，不能用可见行数编号。冷历史按宿主快照顺序读，不激活会话。
-export async function resumeLines(ctx, sessionId, progress) {
+export async function resumeLines(ctx, sessionId, progress, signal) {
   const live = ctx.sessions.get(sessionId)
-  if (live) return progress(live).boundaries
-  const view = await ctx.get('sessionQuery').observeSession(sessionId, { projectionMode: 'none' })
+  if (live && progress) return progress(live).boundaries
+  const cold = !live && await (ctx.get ? ctx.get('sessionQuery') : ctx.sessionQuery)
+    .observeSession(sessionId, { projectionMode: 'none', ...(signal && { signal }) })
   try {
-    const source = view.data ?? view, ids = []
+    const view = live ?? cold, source = live ?? view.data ?? view, ids = []
     const floor = view.inheritedEventCount ?? source.inheritedEventCount ?? 0
-    for (let a = floor; a <= view.cursor; a += 128) {
-      const b = Math.min(view.cursor + 1, a + 128)
+    const end = live ? live.seq : view.cursor + 1
+    for (let a = floor; a < end; a += 128) {
+      if (signal && a > floor) await new Promise(resolve => setImmediate(resolve))
+      signal?.throwIfAborted()
+      const b = Math.min(end, a + 128)
       const rows = source.readEvents ? await source.readEvents(a, b)
         : source.snapshotEvents ? source.snapshotEvents(a, b) : source.events.slice(a, b)
       for (const event of rows) {
@@ -97,7 +101,60 @@ export async function resumeLines(ctx, sessionId, progress) {
       }
     }
     return ids
-  } finally { view[Symbol.dispose]() }
+  } finally { if (cold) cold[Symbol.dispose]() }
+}
+
+// 只在第一次读取压缩模型目录时补计旧版分界线，平时不遍历会话。补计前的成功事务
+// 暂存检查点 ID，与扫描期间的新提交合并去重；完成后只保存总数，删除历史也不扣减。
+export function createCompressionStats(ctx, stored, write) {
+  const restored = Number.isSafeInteger(stored?.count) && stored.count >= 0
+  let count = restored ? stored.count : 0
+  const savedIds = Array.isArray(stored?.pending) ? stored.pending : null
+  let pending = !restored || savedIds ? new Set(savedIds ?? []) : null
+  const controller = new AbortController(), { signal } = controller
+  let scan, history, counting = !!pending && !!ctx.sessions?.list
+  function persist() {
+    const row = pending ? { count, pending: [...pending] } : { count }
+    // 统计使用各版自己的设置写队列，写入失败不改变压缩结果。
+    return write(row).catch(() => console.warn('[老Mon] 压缩次数暂未保存。'))
+  }
+  async function collect() {
+    const service = key => ctx.get ? ctx.get(key) : ctx[key]
+    const persistence = service('sessionPersistence')
+    if (!persistence?.list || !service('sessionQuery')?.observeSession) return
+    const rows = await persistence.list({ signal })
+    const sessions = new Set(rows.map(row => row.header.id))
+    for (const session of ctx.sessions.list()) sessions.add(session.id)
+    history = new Set()
+    for (const key of sessions) {
+      await new Promise(resolve => setImmediate(resolve))
+      signal.throwIfAborted()
+      try {
+        for (const id of await resumeLines(ctx, key, null, signal)) if (!pending.has(id)) history.add(id)
+      } catch { /* 已删除或无法读取的旧记录不影响其他会话。 */ }
+    }
+    signal.throwIfAborted()
+    count += history.size
+    history = pending = null
+    await persist()
+  }
+  return {
+    snapshot: () => ({ compressionCount: count + (history?.size ?? 0), compressionCounting: counting }),
+    start() {
+      if (!counting || signal.aborted) return
+      return scan ??= collect().catch(() => {
+        if (!signal.aborted) console.warn('[老Mon] 旧压缩次数暂未补计。')
+      }).finally(() => { counting = false })
+    },
+    record(id) {
+      if (!id || signal.aborted || pending?.has(id)) return
+      pending?.add(id)
+      history?.delete(id)
+      count++
+      void persist()
+    },
+    close() { controller.abort() },
+  }
 }
 
 function contextTokens(ctx, session, pending) {
@@ -117,7 +174,130 @@ export function createResumeState() {
 
 const compatible = engine => typeof engine?.compactRegion === 'function' && typeof engine.regionDependencies === 'function'
 
+const createsChild = new Set(['subagent', 'subagent_fork', 'workflow', 'ralph', 'spawn_teammate'])
+const is63 = name => typeof name === 'string' && /(?:^|\D)6\.3(?!\d)/.test(name)
+const delegated = (agent, header = agent?.session?.header) => header?.origin === 'subagent' ||
+  header?.delegationDepth > 0 || agent?.options?.subagentDepth > 0
+
+export function installNestingRule(ctx, sessions, enabled) {
+  if (!ctx.effect) return
+  const reason = '6.3 会话的子代理不能再创建下一级子代理，请由主会话直接派发。'
+  const service = key => ctx.get ? ctx.get(key) : ctx[key]
+  const names = sessions?.matchesDisplayName ? sessions : createModelNames({ get: service })
+  let active = true
+  ctx.effect(() => () => { active = false })
+  const applies = agent => active && delegated(agent) && enabled()
+
+  // 0.2 会话控制器的待选模型优先于旧请求；0.3+ 由 AgentModel 持有同一投影。
+  function route(agent, session, view) {
+    try {
+      const current = agent?.model?.current?.()
+      if (current) return current
+      const p = service('sessionProjections')
+      const selection = view ? view.projections?.values?.modelSelection :
+        (p?.getProjections ?? p?.snapshot)?.call(p, session, ['modelSelection'])?.values?.modelSelection
+      const selected = selection?.next ?? selection?.lastUsed
+      if (selected) return selected
+    } catch { /* 非派生工具也会读工具视图，不能让选模投影失败阻断通信。 */ }
+    return session?.requestHeader?.()?.config ?? agent?.options
+  }
+
+  // 只沿委派关系向上找，普通分叉也有 parentSession，但它是另一棵树。
+  // 0.3+ 重开深层子时中间创建者可能不驻留，root 和 ancestors 仍由 manager 保留。
+  function lineage(agent, cold) {
+    const live = service('subagents')?.manager?.resident?.get(agent.id)
+    const owner = live?.root ?? live?.parent
+    const ids = new Set([agent.id]), routes = [], missing = []
+    if (owner) ids.add(owner.id)
+    for (const id of live?.ancestors ?? []) ids.add(id)
+    for (const id of ids) {
+      const member = id === agent.id ? agent : service('agents')?.get(id) ?? (owner?.id === id ? owner : undefined)
+      const session = member?.session ?? service('sessions')?.get(id)
+      const row = session ? { header: session.header, route: route(member, session) } : cold?.get(id)
+      if (!row) { if (!cold?.has(id)) missing.push(id); continue }
+      if (row.route?.model) routes.push(row.route)
+      const header = sessions?.ownership?.headerOf?.(row.header) ?? row.header
+      if (delegated(member, header) && header?.parentSession) ids.add(header.parentSession)
+    }
+    return { routes, missing }
+  }
+
+  async function blocked(agent, signal, selected) {
+    // 切模只改变下次请求；正在派发工具的这一步仍属于已记录的模型。
+    if (!selected && agent.status === 'running') selected = agent.session?.requestHeader?.()?.config
+    // 显示名和冷父查询会让出执行权；每次返回后重读当前整条链，不能用切模前的结果作决定。
+    const cold = new Map(), checked = new Map()
+    const key = r => JSON.stringify([r.provider, r.model])
+    while (applies(agent)) {
+      const { routes, missing } = lineage(agent, cold)
+      if (selected?.model) routes.push(selected)
+      if (routes.some(r => is63(r.model) || checked.get(key(r)))) return true
+      const pending = routes.find(r => r.provider && !checked.has(key(r)))
+      if (pending) {
+        checked.set(key(pending), await matchesModel(service('llm'), names, { ...pending, signal }, is63))
+      } else if (missing.length) {
+        const id = missing[0]
+        let view
+        try {
+          view = await service('sessionQuery')?.observeSession(id, { signal })
+          cold.set(id, view && { header: view.header, route: route(null, view.data ?? view, view) })
+        } catch { signal?.throwIfAborted(); cold.set(id, null) }
+        finally { view?.[Symbol.dispose]?.() }
+      } else return false
+    }
+    return false
+  }
+
+  function bind(key, install) {
+    const attach = scope => {
+      const off = []
+      scope.effect(() => () => { for (const restore of off.reverse()) restore() })
+      install(originalEngine(scope.get ? scope.get(key) : scope[key]), off)
+    }
+    if (ctx.inject) ctx.inject([key], attach)
+    else attach(ctx)
+  }
+  // 三代的本地、外部、fork、工作流和自定义名称的入口均在这里汇合。
+  // 不拦 materialize：它还负责旧子重开、收信和改模型。
+  bind('subagents', (runtime, off) => {
+    const guard = original => async function (spec, ...args) {
+      const parent = spec.parent ?? spec.request?.parent
+      if (applies(parent) && await blocked(parent, spec.signal)) throw new Error(reason)
+      return original.call(this, spec, ...args)
+    }
+    wrapMethod(runtime, 'startActivation', guard, off)
+    for (const key of ['startLocal', 'startExternal']) wrapMethod(runtime?.manager, key, guard, off)
+  })
+  ctx.on?.('tools/pre-execute', async ({ name, agent, signal }, next) => {
+    if (createsChild.has(name) && applies(agent) && await blocked(agent, signal)) return { kind: 'deny', reason }
+    return next()
+  }, { prepend: true })
+  // 只过滤本次视图，保留全局注册、控制工具、其他会话及已接受的批次。
+  bind('tools', (tools, off) => {
+    for (const key of ['view', 'visible']) wrapMethod(tools, key, original => function (agent, ...args) {
+      const result = original.call(this, agent, ...args)
+      if (applies(agent) && lineage(agent).routes.some(r => is63(r.model))) {
+        const visible = new Map(result.visible ?? result)
+        for (const name of createsChild) visible.delete(name)
+        return result.visible ? { ...result, visible } : visible
+      }
+      return result
+    }, off)
+  })
+  // ToolStep 先于 assemble 捕获；别名和冷父需异步解析，最终声明在 assemble 返回时才齐全。
+  bind('systemPrompt', (prompt, off) => wrapMethod(prompt, 'assemble', original => async function (...args) {
+    const result = await original.apply(this, args)
+    const { agent, signal, modelSelection } = args[0] ?? {}
+    if (applies(agent) && result.tools?.some(t => createsChild.has(t.name)) &&
+        await blocked(agent, signal, modelSelection ?? result.variables)) {
+      return { ...result, tools: result.tools.filter(t => !createsChild.has(t.name)) }
+    }
+    return result
+  }, off))
+}
+
 export function installResume(ctx, sessions, controls, settings, resume) {
+  installNestingRule(ctx, sessions, () => settings.enabled?.('blockNested63') !== false)
   const llm = ctx.llm
   if (!ctx.tokenMeter || typeof llm?.adapterStream !== 'function') return
   // 设置页可能先于首个会话打开。读已激活的预设模块，不加载/切换用户会话。
@@ -231,7 +411,9 @@ export function installResume(ctx, sessions, controls, settings, resume) {
         const event = { tokens, steps, totalSteps, turns, provider: config.provider, model: config.model }
         report(event, 'running')
         try {
-          compacted = !!await compact(agent, engine, config, signal, valid)
+          const result = await compact(agent, engine, config, signal, valid)
+          compacted = !!result
+          if (compacted) settings.compressionStats?.record(result.compactionId)
           report(event, compacted ? 'done' : valid() ? 'empty' : 'cancelled')
         } catch (error) {
           const cancelled = signal.aborted || !valid()

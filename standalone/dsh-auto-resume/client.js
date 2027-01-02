@@ -4,6 +4,10 @@ window.__ModuleLoader__.load({
     const React = require('react'), h = React.createElement
     const { useEffect, useRef, useState } = React
     // mon-first-setup:start
+    function compressionTotal(count) {
+      return Number.isSafeInteger(count) && count >= 0
+        ? h('small', { className: 'mon-compression-count', 'aria-live': 'polite' }, `已为您压缩 ${count} 次`) : null;
+    }
     function UpdateStatus({ status }) {
       if (!status?.current) return null;
       const { current, phase, latest, error } = status;
@@ -1047,7 +1051,7 @@ window.__ModuleLoader__.load({
       .dsh-ah-session-menu button.mon-delete { color:var(--dsw-alias-state-error-primary,#d03046); }
     `;
 
-    function popupMenu(row, point, title, label, current, onClose, setup) {
+    function popupMenu(row, point, title, label, current, onClose, setup, container = document.body) {
       const previous = document.activeElement;
       const node = rowElement('div', 'dsh-ah-session-menu');
       const notice = rowElement('small', '');
@@ -1074,7 +1078,7 @@ window.__ModuleLoader__.load({
         button.setAttribute('role', 'menuitem');
         button.onclick = event => {
           event.stopPropagation();
-          if (!signal.aborted && current()) void run();
+          if (!signal.aborted && current()) void run(event);
           else close();
         };
         node.append(button);
@@ -1101,7 +1105,7 @@ window.__ModuleLoader__.load({
           : (index + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
         items[next].focus();
       }, capture);
-      document.body.append(node);
+      container.append(node);
       if (typeof node.showPopover === 'function') {
         node.setAttribute('popover', 'manual');
         try { node.showPopover(); } catch { node.removeAttribute('popover'); }
@@ -1178,8 +1182,20 @@ window.__ModuleLoader__.load({
     function installChildMenus(ctx, modules, otherMenu) {
       const list = ctx.sessions?.list, pending = new Map();
       const enabled = () => !modules.enabled || modules.enabled('manualDelete');
-      let dismiss, alert, timer, channel;
+      let dismiss, alert, timer, channel, release;
       function clearAlert() { clearTimeout(timer); alert?.remove(); alert = undefined; }
+      function releasePointer() { release?.(); release = undefined; }
+      function keepTree(panel, { clientX, clientY }) {
+        // 菜单消失、列表变短时，浏览器会在同一坐标补发 out，React 据此触发悬停收起。
+        // 只忽略这类原地移出；用户再次移动或操作时立即交还原生行为。
+        releasePointer();
+        const leave = event => {
+          if (Math.floor(event.clientX) === clientX && Math.floor(event.clientY) === clientY &&
+              event.relatedTarget && !panel.contains(event.relatedTarget)) event.stopPropagation();
+        };
+        release = onEvents([panel, ['pointerout', 'mouseout'], leave],
+          [window, ['pointermove', 'pointerdown', 'keydown'], releasePointer, true], [window, ['blur'], releasePointer]);
+      }
       function receive(ids) {
         if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id)) return;
         const removed = new Set(ids);
@@ -1231,19 +1247,24 @@ window.__ModuleLoader__.load({
           const rect = row.getBoundingClientRect();
           point = { x: rect.left, y: rect.bottom };
         }
-        // 原生目录可在鼠标移出时自动收起；菜单保留右键时的 ID，绝不按标题重新找行。
+        // 菜单仍在浏览器顶层展示，但属于原生目录，移入菜单和按下删除都不算离开目录。
+        const tree = row.querySelector('template[data-mon-child]') && row.closest('[role=tree]');
         const current = () => enabled() && (!row.isConnected || childRowId(row, list) === id);
         dismiss = popupMenu(row, point, title, '子代理操作：' + title, current, () => { dismiss = undefined; }, ({ add, close }) => {
-          const item = add('删除子代理', () => { close(); void remove(id, title); });
+          const item = add('删除子代理', event => {
+            if (tree && event.detail) keepTree(tree.parentElement, event);
+            close(!!tree);
+            void remove(id, title);
+          });
           item.className = 'mon-delete';
           item.title = '停止并删除此子代理及其后代';
           return modules.subscribe(() => { if (!enabled()) close(); });
-        });
+        }, tree?.parentElement);
       }
       const off = onEvents([typeof window.addEventListener === 'function' ? window : document, ['contextmenu'], open, true]);
       return () => {
         off();
-        dismiss?.(); clearAlert(); channel?.close();
+        dismiss?.(); releasePointer(); clearAlert(); channel?.close();
         for (const controller of pending.values()) controller.abort();
         pending.clear();
       };
@@ -2454,11 +2475,20 @@ window.__ModuleLoader__.load({
       const pending = useRef(null)
       async function submit(action) {
         const controller = pending.current = new AbortController()
-        setBusy(true); setError(''); setNote('')
+        const toggle = action === 'setBlockNested63'
+        setBusy(true); setError(''); if (!toggle) setNote('')
         try {
-          const result = await api(action === 'read' ? { action } : { action, settings: draft }, controller.signal)
+          const body = toggle ? { action, blockNested63: data.settings.blockNested63 === false }
+            : action === 'save' ? { action, settings: draft } : { action }
+          const result = await api(body, controller.signal)
           if (controller.signal.aborted) return
-          setData(result); setDraft(result.settings)
+          if (toggle) {
+            setData(current => ({ ...current, ...result }))
+            return
+          }
+          // 派发开关单独即时保存，续接草稿不带它，避免覆盖其他窗口的新选择。
+          const { blockNested63, ...fields } = result.settings
+          setData(result); setDraft(fields)
           if (action === 'save') {
             setNote('已保存，下一步生效')
             for (const refresh of refreshDocks) refresh()
@@ -2470,15 +2500,17 @@ window.__ModuleLoader__.load({
         submit('read')
         return () => pending.current?.abort()
       }, [])
-      // 摘要或自动更新进行中时仅刷新状态，不覆盖正在编辑的模型和阈值。
+      // 摘要、历史补计或自动更新进行中时仅刷新状态，不覆盖正在编辑的模型和阈值。
       useEffect(() => {
         const updating = ['pending', 'checking', 'downloading'].includes(data?.updateStatus?.phase)
-        if (busy || (!updating && data?.last?.phase !== 'running')) return
+        if (busy || (!updating && data?.last?.phase !== 'running' && data?.compressionCounting !== true)) return
         const controller = new AbortController()
         const timer = setTimeout(async () => {
           try {
-            const { last, available, updateStatus } = await api({ action: 'status' }, controller.signal)
-            if (!controller.signal.aborted && !pending.current) setData(current => ({ ...current, last, available, updateStatus }))
+            const { last, available, updateStatus, compressionCount, compressionCounting } = await api({ action: 'status' }, controller.signal)
+            if (!controller.signal.aborted && !pending.current) {
+              setData(current => ({ ...current, last, available, updateStatus, compressionCount, compressionCounting }))
+            }
           } catch (e) { if (!controller.signal.aborted) setError(e.message) }
         }, 2500)
         return () => { clearTimeout(timer); controller.abort() }
@@ -2512,6 +2544,7 @@ window.__ModuleLoader__.load({
             } },
             !selected && h('option', { value: '', disabled: true }, draft.model ? '原压缩模型不可用，请重新选择' : '请选择压缩模型'),
             data.choices.map(row => h('option', { value: key(row), key: key(row) }, `${row.name} · ${row.provider} / ${row.model}`)))),
+        compressionTotal(data.compressionCount),
         h('small', null, '所选模型根据对话文字和工具记录生成摘要。续接后仍由 6.3 Astra 工作。'),
         h('div', { className: 'ar-block' },
           h('div', { className: 'ar-heading' }, h('h4', null, '满足任一条件即续接'),
@@ -2523,6 +2556,11 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', disabled: busy, onClick: () => update({ minimumSteps: 16, minimumTurns: 1 }) }, '恢复默认达标线')),
           h('div', { className: 'ar-limits' }, number('minimumSteps', '步数合格线'), h('span', null, '且'), number('minimumTurns', '用户轮数至少')),
           h('small', null, '主会话和每个子代理分别按累计步数、用户轮数核验，不计继承的历史。达标线不触发续接。')),
+        h('div', { className: 'ar-block' },
+          h('div', { className: 'ar-heading' }, h('h4', null, '禁止 6.3 会话嵌套子代理'),
+            h('button', { type: 'button', className: 'ar-switch', role: 'switch', 'aria-label': '禁止 6.3 会话嵌套子代理',
+              'aria-checked': data.settings.blockNested63 !== false, disabled: busy, onClick: () => submit('setBlockNested63') })),
+          h('small', null, '6.3 主会话可以创建直属子代理，但这些子代理不能再创建子代理。使用 6.3 的子代理也不能继续下派。切换后立即生效，不影响已有子代理的管理。')),
         h(VisualPreferences, { minimum: draft.minimumSteps }),
         h(Recent, { last: data.last }), problem && h('p', { role: 'alert' }, problem),
         h('footer', null, h('span', { role: error ? 'alert' : 'status' }, error || note), refresh,

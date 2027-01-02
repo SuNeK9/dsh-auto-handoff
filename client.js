@@ -2943,7 +2943,9 @@ window.__ModuleLoader__.load({
       ['DSH 上下文压缩', [
         ['nativeCompactionBlocked', '禁止压缩', '默认开启。仅当会话或摘要使用 6.3 Astra 或 Gemini 4 Neon High 时禁止 DSH 压缩。关闭后，压缩阈值仍只对这两款模型生效。'],
       ]],
-      ['会话与子代理', []],
+      ['会话与子代理', [
+        ['blockNested63', '禁止 6.3 会话嵌套子代理', '默认开启。6.3 主会话可以直接派出子代理，但子代理不能再派下一级。使用 6.3 的子代理也不能继续下派。关闭后沿用 DSH 原有规则。'],
+      ]],
       ['管家', [
         ['butler', 'Bot 管家', '关闭会停止管家和助手的问答、定时提醒与记忆整理。保留已有数据，错过的提醒不会补发。'],
       ]],
@@ -2995,7 +2997,7 @@ window.__ModuleLoader__.load({
           if (dead || pending !== controller) return;
           controller.signal.throwIfAborted();
           const validValues = moduleKeys.every(key => typeof data?.values?.[key] === 'boolean' ||
-            (key === 'nativeCompactionBlocked' && data?.values?.[key] === undefined));
+            ((key === 'nativeCompactionBlocked' || key === 'blockNested63') && data?.values?.[key] === undefined));
           if (!Number.isSafeInteger(data?.revision) || !validValues) {
             if (response.status === 404 && value.revision == null) {
               publish({ values: { butler: true, manualDelete: true, autoCleanup: true } });
@@ -3015,6 +3017,7 @@ window.__ModuleLoader__.load({
           publish({ revision: data.revision, values: data.values, status: data.status, unavailable: data.unavailable,
             needsSetup: data.needsSetup === true && !data.fault, updateStatus: data.updateStatus,
             automation: data.automation, automationDefaults: data.automationDefaults, resumeStatus: data.resumeStatus,
+            compressionCount: data.compressionCount, compressionCounting: data.compressionCounting === true,
             resumeAvailable: data.resumeAvailable, minimumSteps: data.minimumSteps, minimumStepsDefault: data.minimumStepsDefault,
             minimumTurns: data.minimumTurns, minimumTurnsDefault: data.minimumTurnsDefault,
             nativeCompactionThreshold: data.nativeCompactionThreshold, nativeCompactionThresholdDefault: data.nativeCompactionThresholdDefault,
@@ -3135,6 +3138,10 @@ window.__ModuleLoader__.load({
       return neonWord.test(text) || neonWord.test(text.replace(/[a-z](?=[A-Z])|[A-Z](?=[A-Z][a-z])/g, '$& '));
     }
     // mon-first-setup:start
+    function compressionTotal(count) {
+      return Number.isSafeInteger(count) && count >= 0
+        ? h('small', { className: 'mon-compression-count', 'aria-live': 'polite' }, `已为您压缩 ${count} 次`) : null;
+    }
     function UpdateStatus({ status }) {
       if (!status?.current) return null;
       const { current, phase, latest, error } = status;
@@ -3287,11 +3294,12 @@ window.__ModuleLoader__.load({
           .catch(e => { if (!controller.signal.aborted) setError(e.message); });
         return () => controller.abort();
       }, [resume, reload]);
+      const polling = state.resumeStatus?.phase === 'running' || (resume && state.compressionCounting);
       React.useEffect(() => {
-        if (state.resumeStatus?.phase !== 'running') return;
+        if (!polling) return;
         const timer = setInterval(modules.refresh, 2500);
         return () => clearInterval(timer);
-      }, [modules, state.resumeStatus?.phase]);
+      }, [modules, polling]);
       function edit(patch) { setDraft({ ...value, ...patch }); }
       const selected = choices?.some(item => item.provider === value.provider && item.model === value.model);
       const valid = positiveLimit(value.tokenLimit) && positiveLimit(value.stepLimit);
@@ -3316,6 +3324,7 @@ window.__ModuleLoader__.load({
               onChange: e => { const [provider, model] = JSON.parse(e.currentTarget.value); edit({ provider, model }); } },
               !selected && h('option', { value: '', disabled: true }, !choices ? '读取模型目录…' : value.model ? '原压缩模型不可用，请重新选择' : '请选择压缩模型'),
               ...(choices ?? []).map(item => h('option', { key: key(item), value: key(item) }, `${item.name} · ${item.provider} / ${item.model}`)))),
+          compressionTotal(state.compressionCount),
           h('small', null, '可见对话和工具记录将发给所选模型生成摘要，续接后仍由 6.3 Astra 工作。'),
           h('div', { className: 'mon-resume-limits' }, number('tokenLimit', '续接上下文（tokens）'), h('span', null, '或'), number('stepLimit', '续接步数')),
           h('small', null, '任一项达到即在下一步发送前续接。首次设置的「续接轮数」即这里的续接步数，分别核对本段步数和待发送的助手消息条数。累计轮数、步数不清零。'),
@@ -3715,7 +3724,7 @@ window.__ModuleLoader__.load({
       });
     }
 
-    function popupMenu(row, point, title, label, current, onClose, setup) {
+    function popupMenu(row, point, title, label, current, onClose, setup, container = document.body) {
       const previous = document.activeElement;
       const node = botElement('div', 'dsh-ah-session-menu');
       const notice = botElement('small', '');
@@ -3742,7 +3751,7 @@ window.__ModuleLoader__.load({
         button.setAttribute('role', 'menuitem');
         button.onclick = event => {
           event.stopPropagation();
-          if (!signal.aborted && current()) void run();
+          if (!signal.aborted && current()) void run(event);
           else close();
         };
         node.append(button);
@@ -3769,7 +3778,7 @@ window.__ModuleLoader__.load({
           : (index + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
         items[next].focus();
       }, capture);
-      document.body.append(node);
+      container.append(node);
       if (typeof node.showPopover === 'function') {
         node.setAttribute('popover', 'manual');
         try { node.showPopover(); } catch { node.removeAttribute('popover'); }
@@ -3846,8 +3855,20 @@ window.__ModuleLoader__.load({
     function installChildMenus(ctx, modules, otherMenu) {
       const list = ctx.sessions?.list, pending = new Map();
       const enabled = () => !modules.enabled || modules.enabled('manualDelete');
-      let dismiss, alert, timer, channel;
+      let dismiss, alert, timer, channel, release;
       function clearAlert() { clearTimeout(timer); alert?.remove(); alert = undefined; }
+      function releasePointer() { release?.(); release = undefined; }
+      function keepTree(panel, { clientX, clientY }) {
+        // 菜单消失、列表变短时，浏览器会在同一坐标补发 out，React 据此触发悬停收起。
+        // 只忽略这类原地移出；用户再次移动或操作时立即交还原生行为。
+        releasePointer();
+        const leave = event => {
+          if (Math.floor(event.clientX) === clientX && Math.floor(event.clientY) === clientY &&
+              event.relatedTarget && !panel.contains(event.relatedTarget)) event.stopPropagation();
+        };
+        release = onEvents([panel, ['pointerout', 'mouseout'], leave],
+          [window, ['pointermove', 'pointerdown', 'keydown'], releasePointer, true], [window, ['blur'], releasePointer]);
+      }
       function receive(ids) {
         if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id)) return;
         const removed = new Set(ids);
@@ -3899,19 +3920,24 @@ window.__ModuleLoader__.load({
           const rect = row.getBoundingClientRect();
           point = { x: rect.left, y: rect.bottom };
         }
-        // 原生目录可在鼠标移出时自动收起；菜单保留右键时的 ID，绝不按标题重新找行。
+        // 菜单仍在浏览器顶层展示，但属于原生目录，移入菜单和按下删除都不算离开目录。
+        const tree = row.querySelector('template[data-mon-child]') && row.closest('[role=tree]');
         const current = () => enabled() && (!row.isConnected || childRowId(row, list) === id);
         dismiss = popupMenu(row, point, title, '子代理操作：' + title, current, () => { dismiss = undefined; }, ({ add, close }) => {
-          const item = add('删除子代理', () => { close(); void remove(id, title); });
+          const item = add('删除子代理', event => {
+            if (tree && event.detail) keepTree(tree.parentElement, event);
+            close(!!tree);
+            void remove(id, title);
+          });
           item.className = 'mon-delete';
           item.title = '停止并删除此子代理及其后代';
           return modules.subscribe(() => { if (!enabled()) close(); });
-        });
+        }, tree?.parentElement);
       }
       const off = onEvents([typeof window.addEventListener === 'function' ? window : document, ['contextmenu'], open, true]);
       return () => {
         off();
-        dismiss?.(); clearAlert(); channel?.close();
+        dismiss?.(); releasePointer(); clearAlert(); channel?.close();
         for (const controller of pending.values()) controller.abort();
         pending.clear();
       };
@@ -5317,6 +5343,284 @@ window.__ModuleLoader__.load({
     }
     // mon-drafts:end
 
+    // 聊天搜索只在按快捷键时建立面板。命中位置来自宿主会话日志，不按气泡文字猜测是哪一条。
+    const searchStyle = `
+      .mon-search { --edge:var(--dsw-alias-border-l3,#89989e42); --accent:var(--dsw-alias-brand-primary,#148562);
+        position:fixed; inset:min(10vh,76px) 0 auto; margin:0 auto; z-index:2147483647; color:var(--dsw-alias-label-primary,CanvasText);
+        background:var(--dsw-alias-bg-base,Canvas); border:1px solid var(--edge); border-radius:16px; padding:8px;
+        width:min(540px,calc(100vw - 20px)); max-height:82vh; font:14px/1.5 system-ui,sans-serif; box-sizing:border-box;
+        box-shadow:0 12px 52px #0e23352b,0 2px 9px #0e233514; display:flex; flex-direction:column; -webkit-app-region:no-drag; }
+      .mon-search button,.mon-search input { font:inherit; color:inherit; border:0; background:none; border-radius:8px; padding:5px 10px; }
+      .mon-search button { cursor:pointer; text-align:left; }
+      .mon-search button:hover,.mon-search button:focus-visible,.mon-search .mon-hit[aria-current] { background:color-mix(in srgb,currentColor 6%,transparent); }
+      .mon-search .mon-query,.mon-search .mon-scope { display:flex; align-items:center; gap:4px; padding:2px 4px; }
+      .mon-search .mon-query { border-bottom:1px solid var(--edge); margin-bottom:5px; padding-bottom:6px; }
+      .mon-search input { flex:1; font-size:16px; min-width:0; outline:none; }
+      .mon-search .mon-query button { font-size:20px; line-height:22px; }
+      .mon-search .mon-scope { flex-wrap:wrap; font-size:13px; }
+      .mon-search [aria-pressed=true] { background:color-mix(in srgb,var(--accent) 12%,transparent); color:var(--accent); font-weight:600; }
+      .mon-search [role=status],.mon-search small { color:var(--dsw-alias-label-secondary,inherit); font-size:12px; }
+      .mon-search [role=status] { margin-inline: auto 6px; overflow-wrap:anywhere; }
+      .mon-search .mon-hits { overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }
+      .mon-search .mon-hit,.mon-search .mon-more { display:block; padding:9px 12px; width:100%; box-sizing:border-box; margin-top:3px; }
+      .mon-hit small { display:block; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; margin-bottom:3px; }
+      .mon-hit time { float:right; margin-left:10px; font-variant-numeric:tabular-nums; }
+      .mon-hit span { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
+      .mon-hit[aria-current] { box-shadow:inset 3px 0 var(--accent); }
+      .mon-search .mon-more { text-align:center; color:var(--accent); }
+      .mon-search mark { background:#ffdc74; color:#372908; border-radius:3px; }
+      .mon-match { outline:2px solid #e3a51b; outline-offset:3px; border-radius:8px; background-color:#ffca3021; }
+      ::highlight(mon-history) { background-color:#ffda56; color:#261c00; }
+    `;
+    const conversationSelector = '[data-conversation-session]';
+    const inSidebar = node => node.closest('[data-conversation-variant="embedded"],[data-sidebar-chat],[data-rightbar-col],[data-sidebar-right-panel]');
+    const onScreen = node => node?.isConnected && node.getClientRects().length && !node.closest('[inert],[aria-hidden=true]');
+    const nextPaint = () => new Promise(requestAnimationFrame);
+    function messageKey(chat, hit) {
+      if (!chat) return;
+      const matches = node => hit.role === 'assistant'
+        ? node?.kind === 'assistant-step' && node.data.finalNode?.seq === hit.seq
+        : node?.data?.seq === hit.seq && ['user', 'steering', 'context', 'turn-trigger'].includes(node.kind);
+      const keys = hit.turn != null && chat.locations?.getTurn(hit.turn);
+      if (keys) for (const key of keys) if (matches(chat.nodes.get(key))) return key;
+      for (const node of chat.nodes.values()) if (matches(node)) return node.key;
+    }
+    async function locateHistory(ctx, origin, hit, signal) {
+      const id = hit.sessionId, ui = ctx.uiWorkspace, sessions = ctx.sessions;
+      const same = origin?.dataset.conversationSession === id && onScreen(origin);
+      const target = sessions.subagentAddress?.(id) ?? (hit.parentId
+        ? { parentSessionId: hit.parentId, childSessionId: id, mode: hit.mode || 'unknown' } : id);
+      if (!same) await ui.openSession(target);
+      signal.throwIfAborted();
+      const reference = ui.mainReference;
+      const binding = reference?.sessionId === id && reference.ready ? await reference.ready : sessions.binding(id);
+      signal.throwIfAborted();
+      if (!binding) throw new Error('无法打开该会话');
+      const view = ctx.uiConversation.binding(binding);
+      view.activate('chat');
+      const source = view.target('chat');
+      let key = messageKey(source.getSnapshot(), hit);
+      if (!key) {
+        // 原生 loadThrough 在普通上翻尚未完成时会直接返回。先接收已经在路上的一页。
+        const session = binding.session;
+        for (;;) {
+          const state = session.getSnapshot?.();
+          if (state?.openState === 'error') throw new Error('无法打开该会话');
+          if (!state?.loadingOlder && state?.openState !== 'loading') {
+            if (state?.historyLoadStatus === 'pendingConsumption') session.consumeOlder();
+            break;
+          }
+          await nextPaint();
+          signal.throwIfAborted();
+        }
+        await session.loadThrough(Math.min(hit.turnSeq ?? hit.seq, hit.seq));
+        signal.throwIfAborted();
+        key = messageKey(source.getSnapshot(), hit);
+        if (!key && view.snapshot?.getSnapshot()?.inheritedHistoryFolded) view.setInheritedHistoryFolded?.(false);
+      }
+      // 等待会话切换和历史窗口提交。助手的 reasoning/response 共用一个 key，定位正文而非思考行。
+      const selector = `[data-conversation-session="${CSS.escape(id)}"]`;
+      const until = performance.now() + 5000;
+      let revealed, tab, shownAt, snapshot;
+      while (performance.now() < until) {
+        await nextPaint();
+        signal.throwIfAborted();
+        const root = same && onScreen(origin) && origin.matches(selector) ? origin :
+          Array.from(document.querySelectorAll(selector)).find(node => onScreen(node) && !inSidebar(node));
+        if (!root) continue;
+        if (!inSidebar(root)) {
+          const first = root.parentElement.querySelector('[data-conversation-tabs] [role=tab]');
+          if (first && first !== tab && first.getAttribute('aria-selected') === 'false') { tab = first; first.click(); continue; }
+        }
+        if (!key && snapshot !== source.getSnapshot()) { snapshot = source.getSnapshot(); key = messageKey(snapshot, hit); }
+        if (!key) continue;
+        const row = root.querySelector(`[data-chat-node-key="${CSS.escape(key)}"]:not([data-chat-group-part="reasoning"])`);
+        if (!row) continue;
+        if (revealed !== row || (row.closest('[hidden="until-found"]') && performance.now() - shownAt > 200)) {
+          revealed = row; shownAt = performance.now();
+          row.dispatchEvent(new Event('beforematch', { bubbles:true }));
+          if (hit.relay) row.querySelector('button[aria-expanded=false],[role=button][aria-expanded=false]')?.click();
+          continue;
+        }
+        if (!row.closest('[hidden]') && row.offsetHeight && performance.now() - shownAt > 180) return row;
+      }
+      throw new Error('未能定位这条消息，请重新搜索');
+    }
+    // 用跨文本节点的 Range 标记 Markdown 正文，不向 React 管理的消息插入标签。
+    function revealHistory(row, query, pattern) {
+      row.classList.add('mon-match');
+      row.scrollIntoView({ block:'center', inline:'nearest', behavior:'instant' });
+      const walk = document.createTreeWalker(row, NodeFilter.SHOW_TEXT), nodes = [];
+      let text = '';
+      for (let node; node = walk.nextNode();) {
+        if (node.parentElement.closest('style,script,button,[hidden],[aria-hidden=true]')) continue;
+        nodes.push([node, text.length]); text += node.data;
+      }
+      const index = text.search(pattern);
+      if (index >= 0) {
+        const range = document.createRange(), end = index + query.length;
+        for (const [node, offset] of nodes) {
+          if (index >= offset && index < offset + node.length) range.setStart(node, index - offset);
+          if (end <= offset + node.length) { range.setEnd(node, end - offset); break; }
+        }
+        if (CSS.highlights) CSS.highlights.set('mon-history', new Highlight(range));
+        // 长回复可能跨过多屏，优先把命中的那一行放到可读区。
+        for (let box = range.startContainer.parentElement; box; box = box.parentElement) {
+          if (box.scrollHeight > box.clientHeight && /auto|scroll/.test(getComputedStyle(box).overflowY)) {
+            const rect = range.getBoundingClientRect();
+            if (rect.height) box.scrollTop += rect.top - box.getBoundingClientRect().top - box.clientHeight * .36;
+          }
+          if (box.hasAttribute('data-conversation-scroll')) break;
+        }
+      }
+      return () => { row.classList.remove('mon-match'); CSS.highlights?.delete('mon-history'); };
+    }
+    function installHistorySearch(ctx) {
+      if (!window.addEventListener || !ctx.uiWorkspace) return () => {};
+      let panel, input, status, list, origin, pointer, previous, style, pending, debounce, removeMark, fade;
+      let scope = 'current', query = '', pattern, sessionId, cursor, active;
+      function cancel() { clearTimeout(debounce); pending?.abort(); pending = undefined; }
+      function unmark() { clearTimeout(fade); removeMark?.(); removeMark = undefined; }
+      function close(restore) {
+        cancel(); panel?.remove();
+        panel = input = status = list = active = origin = undefined;
+        if (restore && previous?.isConnected) previous.focus({ preventScroll:true });
+        previous = undefined;
+      }
+      function select(button) {
+        active?.removeAttribute('aria-current'); active = button;
+        active?.setAttribute('aria-current', 'true');
+      }
+      async function jump(hit) {
+        cancel(); unmark();
+        const { signal } = pending = new AbortController();
+        status.textContent = '正在定位…';
+        try {
+          const row = await locateHistory(ctx, origin, hit, signal);
+          signal.throwIfAborted();
+          close(false);
+          removeMark = revealHistory(row, query, pattern);
+          fade = setTimeout(unmark, 5000);
+        } catch (error) {
+          if (!signal.aborted) status.textContent = error.message;
+        }
+      }
+      function result(hit) {
+        const button = botElement('button', 'mon-hit');
+        const who = hit.relay ? '任务' : hit.role === 'user' ? '用户' : '助手';
+        const title = (hit.parentId ? '子代理 · ' : '') + (hit.title || hit.sessionId);
+        const meta = botElement('small', '', who + '  ·  ' + title), preview = botElement('span', '');
+        if (Number.isFinite(hit.time)) meta.prepend(botElement('time', '', dateLabel(hit.time)));
+        const at = hit.text.search(pattern);
+        if (at < 0) preview.textContent = hit.text;
+        else preview.append(hit.text.slice(0, at), botElement('mark', '', hit.text.slice(at, at + query.length)), hit.text.slice(at + query.length));
+        button.append(meta, preview); button.title = title;
+        button.onfocus = () => select(button);
+        button.onclick = () => { select(button); void jump(hit); };
+        return button;
+      }
+      async function search() {
+        cancel();
+        const { signal } = pending = new AbortController();
+        list.querySelector('.mon-more')?.remove();
+        status.textContent = '搜索中…';
+        try {
+          let data;
+          do {
+            const response = await postJSON('api/auto-handoff', { action:'searchHistory', query, scope, sessionId, cursor }, signal);
+            data = await response.json();
+            signal.throwIfAborted();
+            if (!response.ok || !data.ok || !Array.isArray(data.hits)) throw new Error(data.error || '搜索失败，请重试');
+            cursor = data.next;
+          } while (cursor && !data.hits.length);
+          list.append(...data.hits.map(result));
+          const count = list.childElementCount;
+          status.textContent = count ? `${count}${cursor ? '+' : ''} 条结果` : '没有匹配的消息';
+          if (!active) select(list.firstElementChild);
+          else if (data.hits.length) { select(list.children[count - data.hits.length]); active.scrollIntoView({ block:'nearest' }); }
+          if (cursor) {
+            const more = botElement('button', 'mon-more', '加载更多');
+            more.onclick = search; list.append(more);
+          }
+        } catch (error) {
+          if (!signal.aborted) status.textContent = error.message;
+        } finally { if (pending?.signal === signal) pending = undefined; }
+      }
+      function refresh(immediate) {
+        cancel(); cursor = active = undefined; list.replaceChildren();
+        query = input.value.trim();
+        pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu');
+        for (const button of panel.querySelectorAll('[data-scope]')) button.setAttribute('aria-pressed', String(button.dataset.scope === scope));
+        if (!query) status.textContent = scope === 'current' ? '输入关键词搜索此对话' : '搜索所有会话和子代理';
+        else if (!sessionId && scope === 'current') status.textContent = '请先打开对话，或选择全局';
+        else {
+          status.textContent = '搜索中…';
+          if (immediate) void search();
+          else debounce = setTimeout(search, 200);
+        }
+      }
+      function open(target) {
+        if (panel) { input.focus(); input.select(); return; }
+        unmark(); previous = document.activeElement;
+        const current = target?.closest?.(conversationSelector), last = pointer?.deref();
+        origin = onScreen(current) ? current : onScreen(last) ? last : undefined;
+        const ui = ctx.uiWorkspace;
+        sessionId = origin?.dataset.conversationSession ?? ui.mainReference?.sessionId ?? ui.selection?.getSnapshot()?.sessionId;
+        if (!sessionId) {
+          const rows = ctx.sessions.list?.getSnapshot()?.byId ?? {};
+          sessionId = Object.keys(rows).find(id => rows[id]?.retainedBy?.mainView);
+        }
+        if (!origin && sessionId) origin = Array.from(document.querySelectorAll(conversationSelector)).find(node =>
+          node.dataset.conversationSession === sessionId && onScreen(node) && !inSidebar(node));
+        if (!sessionId) scope = 'global';
+        if (!style) { style = botElement('style', '', searchStyle); document.head.append(style); }
+        panel = botElement('section', 'mon-search'); panel.setAttribute('role', 'search'); panel.setAttribute('aria-label', '聊天记录');
+        const line = botElement('div', 'mon-query'), tabs = botElement('div', 'mon-scope'), exit = botElement('button', '', '×');
+        input = botElement('input', ''); input.placeholder = '搜索聊天记录'; input.setAttribute('aria-label', input.placeholder);
+        input.value = query; input.autocomplete = 'off'; input.spellcheck = false;
+        input.oncompositionstart = () => { cancel(); active = undefined; list.replaceChildren(); status.textContent = ''; };
+        input.oninput = e => { if (!e.isComposing) refresh(false); };
+        input.oncompositionend = () => refresh(false);
+        exit.setAttribute('aria-label', '关闭搜索'); exit.title = '关闭搜索 (Esc)'; exit.onclick = () => close(true);
+        line.append(input, exit);
+        for (const [id, title] of [['current', '当前对话'], ['global', '全局']]) {
+          const button = botElement('button', '', title); button.dataset.scope = id;
+          button.onclick = () => { scope = id; refresh(true); input.focus(); };
+          tabs.append(button);
+        }
+        status = botElement('span', ''); status.setAttribute('role', 'status'); tabs.append(status);
+        list = botElement('div', 'mon-hits'); panel.append(line, tabs, list); document.body.append(panel);
+        input.focus(); input.select(); refresh(true);
+      }
+      function keydown(event) {
+        if (event.isComposing) return;
+        const key = event.key;
+        if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && (key === 'f' || key === 'F')) {
+          event.preventDefault(); event.stopImmediatePropagation(); open(event.target); return;
+        }
+        if (!panel) return;
+        if (key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); close(true); return; }
+        if (event.target !== input) return;
+        if (key === 'Enter') {
+          event.preventDefault();
+          if (active) active.click(); else if (!pending) refresh(true);
+        } else if (active && (key === 'ArrowDown' || key === 'ArrowUp')) {
+          event.preventDefault();
+          const next = key === 'ArrowDown' ? active.nextElementSibling : active.previousElementSibling;
+          if (next?.classList.contains('mon-more')) next.click();
+          else if (next) { select(next); next.scrollIntoView({ block:'nearest' }); }
+        }
+      }
+      function press(event) {
+        if (panel?.contains(event.target)) return;
+        const chat = event.target.closest?.(conversationSelector);
+        pointer = chat && new WeakRef(chat);
+        if (panel) close(false);
+      }
+      const detach = onEvents([window, ['keydown'], keydown, true], [window, ['pointerdown'], press, true]);
+      return () => { detach(); close(false); unmark(); style?.remove(); };
+    }
+
     function installResumeLines(ctx) {
       const kind = 'mon-resume-line';
       const batches = new Map();
@@ -5373,6 +5677,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         const stopMotion = mountMotion();
         installDrafts(ctx, React);
+        ctx.effect?.(() => installHistorySearch(ctx));
         if (ctx.uiConversation?.events) installResumeLines(ctx);
         const actions = 'conversation.session.header.actions';
         decorateSlot(ctx.slots, 'conversation.input.permission', undefined, 'permission.access', (Permission, props) =>

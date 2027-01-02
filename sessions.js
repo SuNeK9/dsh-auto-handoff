@@ -149,6 +149,166 @@ function observeEnds(ctx, fn, enabled) {
   })
 }
 
+// 原生全文索引是分词搜索，且工具参数也在其文档中。这里只取聊天节点实际显示的原始文本块。
+function chatLine({ type, data, seq, time, surfaceOp }, child, turn, turnSeq) {
+  if (surfaceOp !== 'append') return
+  const user = type === 'user/message', m = user ? data : data.message
+  const kind = m?.source?.kind, relay = user && child && kind === 'agent-message' && m.source.form === 'relay'
+  if (!Array.isArray(m?.content) || (user ? m.role !== 'user' || (kind !== 'user' && !relay)
+    : m.role !== 'assistant' || kind !== 'model')) return
+  const parts = m.content.filter(b => b.type === 'text' && typeof b.text === 'string').map(b => b.text)
+  // 0.2 把分工正文当用户输入；0.3/0.4 用 relay。剔除宿主额外拼接的发件人和回报指令块。
+  if (relay && /^Agent .+ sent a message: $/.test(parts[0])) parts.shift()
+  if (child && user && m.content.length > 1 && /^(Your parent agent id is |Your final answer is delivered automatically if your parent )/.test(parts.at(-1))) parts.pop()
+  const text = parts.join('\n')
+  if (text) return { role: m.role, messageId: m.id, text, seq, time, turn: data.turn ?? turn, turnSeq, step: data.step, ...(relay && { relay }) }
+}
+
+async function chatIndex(view, current, check) {
+  const { header } = view, child = header.origin === 'subagent', source = view.readEvents ? view : view.data ?? view
+  const end = view.seq ?? view.cursor + 1, floor = view.inheritedEventCount ?? source.inheritedEventCount ?? 0
+  const start = current ? 0 : floor, rows = []
+  let turn, turnSeq, title, label, mode, size = 256
+  for (let a = start; a < end; a += 256) {
+    const b = Math.min(a + 256, end)
+    const events = source.readEvents ? await source.readEvents(a, b)
+      : source.snapshotEvents ? source.snapshotEvents(a, b) : source.events.slice(a, b)
+    check()
+    for (const event of events) {
+      const { type, data, seq } = event
+      if (type === 'turn/start') { turn = data.turn; turnSeq = seq }
+      else if (type === 'turn/end') { turn = turnSeq = undefined }
+      else if (seq >= floor && type === 'session/title') title = data.title
+      else if (seq >= floor && child && type === 'subagent/descriptor') { label = data.label; mode = data.mode }
+      else if (type === 'user/message' || type === 'assistant/message') {
+        const row = chatLine(event, child, turn, turnSeq)
+        if (row) { rows.push(row); size += row.text.length + 128 }
+      }
+    }
+    if (b < end) await new Promise(resolve => setImmediate(resolve))
+  }
+  return { rows, size, header, end, floor, start, mode, title: title || label || header.id, revision: view.revision }
+}
+
+// 每次搜索只列一次目录。分页保存目录和下一段的原始 seq，不持有会话、观察租约或工具数据。
+export function createHistorySearch(ctx, relay) {
+  const pages = new Map(), cache = new Map(), waiting = []
+  const capacity = 12 * 1024 * 1024 // 按可见文本的 UTF-16 长度与消息元数据估算。
+  let size = 0, busy = 0
+  function remember(id, entry) {
+    size -= cache.get(id)?.size ?? 0
+    cache.delete(id)
+    if (entry.size > capacity) return entry
+    cache.set(id, entry)
+    size += entry.size
+    while (size > capacity || cache.size > 4096) {
+      const first = cache.keys().next().value
+      size -= cache.get(first).size
+      cache.delete(first)
+    }
+    return entry
+  }
+
+  async function limited(task) {
+    if (busy >= 2) await new Promise(resolve => waiting.push(resolve))
+    else busy++
+    try { return await task() }
+    finally {
+      if (waiting.length) waiting.shift()()
+      else busy--
+    }
+  }
+
+  async function list(sessionId, signal) {
+    signal.throwIfAborted()
+    const found = new Map()
+    for (const { header: { id, createdAt }, revision } of await ctx.sessionPersistence.list({ signal })) {
+      found.set(id, { id, createdAt, revision })
+    }
+    for (const s of ctx.sessions.list()) found.set(s.id, { id: s.id, createdAt: s.header.createdAt, live: true })
+    const priority = row => row.id === sessionId ? 2 : row.live ? 1 : 0
+    return [...found.values()].sort((a, b) => priority(b) - priority(a) || b.createdAt - a.createdAt || a.id.localeCompare(b.id))
+  }
+
+  return async ({ query, sessionId, scope, cursor }, signal) => {
+    function check() {
+      signal.throwIfAborted()
+      if (relay.closed) throw new Error('插件正在卸载')
+    }
+    check()
+    const current = scope === 'current', key = JSON.stringify([scope, sessionId, query])
+    const page = cursor == null ? { key, index: 0, ids: current ? [{ id: sessionId }] : await limited(() => list(sessionId, signal)) } : pages.get(cursor)
+    check()
+    if (page?.key !== key) return
+    const match = new RegExp(RegExp.escape(query), 'iu'), hits = []
+    let { index, before } = page
+    const deadline = performance.now() + 150
+
+    async function load({ id, createdAt, revision }) {
+      let view
+      try {
+        check()
+        if (relay.deleting?.has(id)) return
+        const live = ctx.sessions.get(id), saved = cache.get(id)
+        if (saved && (!current || !saved.start) && (createdAt == null || saved.header.createdAt === createdAt)) {
+          if (live && saved.header === live.header && saved.end === live.seq) return remember(id, saved)
+          if (!live && saved.revision && (!revision || saved.revision === revision)) {
+            // 续页沿用旧目录，冷记录可能已被删除。首屏全局直接使用刚枚举的修订号。
+            const latest = !cursor && revision || (await ctx.sessionPersistence.stat(id, { signal }))?.revision
+            if (!latest) return
+            if (latest === saved.revision) return remember(id, saved)
+          }
+        }
+        if (!live) view = await (ctx.get?.('sessionQuery') ?? ctx.sessionQuery).observeSession(id, { signal, projectionMode: 'none' })
+        check()
+        const source = live ?? view
+        if (source.header.id !== id || (createdAt != null && source.header.createdAt !== createdAt)) return
+        return remember(id, await chatIndex(source, current, check))
+      } catch (error) {
+        check()
+        if (current) throw error
+      } finally { view?.[Symbol.dispose]() }
+    }
+
+    outer: while (index < page.ids.length) {
+      check()
+      if (index && index % 128 === 0) await new Promise(resolve => setImmediate(resolve))
+      const group = await Promise.all(page.ids.slice(index, index + 2).map(row => limited(() => load(row))))
+      for (const entry of group) {
+        check()
+        const { id } = page.ids[index]
+        if (entry && !relay.deleting?.has(id)) {
+          const { rows, floor, mode, title, header } = entry
+          const parentId = header.origin === 'subagent' ? (relay.sessions?.ownership?.headerOf(header) ?? header).parentSession : undefined
+          for (let i = rows.length - 1; i >= 0; i--) {
+            const row = rows[i]
+            if (!current && row.seq < floor) break
+            if (row.seq >= before) continue
+            const at = row.text.search(match)
+            if (at < 0) continue
+            const a = Math.max(0, at - 64), b = at + query.length + 96
+            const text = ((a ? '…' : '') + row.text.slice(a, b) + (b < row.text.length ? '…' : '')).toWellFormed()
+            hits.push({ sessionId: id, title, parentId, mode, ...row, text })
+            if (hits.length === 50) {
+              if (i > 0) { before = row.seq; break outer }
+              break
+            }
+          }
+        }
+        before = undefined
+        index++
+        if (hits.length === 50) break outer
+      }
+      if (performance.now() >= deadline) break
+    }
+    if (index === page.ids.length) return { ok: true, hits }
+    const next = crypto.randomUUID()
+    if (pages.size >= 24) pages.delete(pages.keys().next().value)
+    pages.set(next, { ...page, index, before })
+    return { ok: true, hits, next }
+  }
+}
+
 /** 原生 Host 适配器；调用控制器实例方法，保留 Cordis 服务的 this 和调用上下文。 */
 export function createSessions(ctx) {
   const registry = ctx.workspaceRegistry
