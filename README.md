@@ -5,13 +5,13 @@
 
 # 老Mon插件
 
-**[下载质量灵动岛（Windows）](<downloads/质量灵动岛.zip?raw=true>)** · 鼠标移到屏幕顶部，查看合格率、档位、近一小时降智率、并发和总消费。并发栏按「实时 / 最高 / 上限」显示，中间是接口返回的近 3 分钟在线会话数。支持单号和双号合计，双号默认每隔 2.5 秒交替刷新。消费查询内置，复用连接，不再需要 Python。右键打开设置，用滚轮调节大小、收起延时和刷新间隔。[配置与使用](<quality-island/>)
+**[下载质量灵动岛（Windows）](<downloads/质量灵动岛.zip?raw=true>)** · 鼠标移到屏幕顶部，查看质量通过率、档位、近一小时降智率、并发和总消费。单号读取接口通过率，双号按有效贡献金额与已评估金额合计。并发栏的「最高」是近 3 分钟在线会话数。桌面程序直接请求 API，无需浏览器或 Python。双号默认每隔 2.5 秒交替刷新，右键可调整。[配置与使用](<quality-island/>)
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/60a8bac5e98d46875373c3d96f283ae41d375c3a/assets/quality-island.png" width="932" alt="质量灵动岛固定展开：S+S 双号合计、合格率、降智率、五栏数据和美元总消费">
+  <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/232e1b1e1ba560eda1e2b82688299cb77621a6bd/assets/quality-island.png" width="932" alt="质量灵动岛固定展开：S+S 双号合计、质量通过率、降智率、五栏数据和美元总消费">
 </p>
 <p align="center">
-  <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/60a8bac5e98d46875373c3d96f283ae41d375c3a/assets/quality-island-settings.png" width="326" alt="灵动岛右键设置：固定展开、四项数值滚轮、玻璃色盘、预设色块和透明度滑杆">
+  <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/232e1b1e1ba560eda1e2b82688299cb77621a6bd/assets/quality-island-settings.png" width="326" alt="灵动岛右键设置：固定展开、四项数值滚轮、玻璃色盘、预设色块和透明度滑杆">
 </p>
 
 **[下载完整版 1.5.19](<downloads/老Mon正式版.zip?raw=true>)** · **[下载自动续接独立版 1.5.19](<downloads/自动续接独立版.zip?raw=true>)** · [DIY 入口](<#diy-插件>) · [版本与校验清单](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases) · [完整版安装](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)

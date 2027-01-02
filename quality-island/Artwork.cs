@@ -77,7 +77,7 @@ namespace QualityIsland
 
         internal const double FaceWidth = 892, FooterLeft = 140, FooterWidth = FaceWidth - FooterLeft - 60;
         internal static readonly double[] Columns = { 230, 378, 502, 646, 802 };
-        static readonly string[] Titles = { "合格 / 已判", "未通过", "判定中", "实时 / 最高 / 上限", "总消费" };
+        static readonly string[] Titles = { "合格 / 已判会话", "未通过", "判定中", "实时 / 最高 / 上限", "总消费" };
         internal static readonly Brush Gold = Solid("#FFD05A");
         static readonly Brush[] Tints = { Green, Coral, Blue, Violet, Gold };
         static readonly string[] Marks = {
@@ -153,6 +153,7 @@ namespace QualityIsland
             span = (changes - 1) * digitGap;
             return time + span + (from == Dash ? .035 : .065);
         }
+        internal bool HasValue { get { return to != Dash; } }
         internal bool Moving(double t) { return t - start < .53 + span; }
         Art.Run Glyph(char c)
         {
@@ -219,61 +220,6 @@ namespace QualityIsland
                 right -= width;
             }
             if (moving) dc.Pop();
-        }
-    }
-
-    internal sealed class PassForecast
-    {
-        static readonly Brush Mint = Art.Solid("#80E8BE");
-        internal const double Width = 248;
-        static readonly Art.Run Lead = new Art.Run("升至", 16, Mint, true);
-        static readonly Art.Run Middle = new Art.Run("%  预计需连过", 16, Mint, true);
-        static readonly Art.Run End = new Art.Run("个", 16, Mint, true);
-        static readonly Art.Run Full = new Art.Run("合格率已达 100.0%", 16, Mint, true);
-        readonly Roller target = new Roller(18, Mint, true), count = new Roller(19, Art.White);
-        long? needed;
-
-        // The ball rounds to tenths of a percent. For 91.8 -> 91.9, the first
-        // qualifying ratio is 91.85%. Each new pass increments BOTH totals.
-        internal static long PassesNeeded(int passed, int judged, int currentTenths)
-        {
-            if (currentTenths >= 1000) return 0;
-            long threshold = currentTenths * 2L + 1;
-            long gap = threshold * judged - 2000L * passed;
-            long gain = 2000 - threshold;
-            return Math.Max(1L, (gap + gain - 1) / gain);
-        }
-        internal void Set(Sample sample, double t)
-        {
-            if (!sample.passed.HasValue || !sample.judged.HasValue || sample.judged <= 0 || !sample.pass_rate_pct.HasValue)
-            {
-                needed = null;
-                return;
-            }
-            int tenths = (int)Math.Round(sample.pass_rate_pct.Value * 10, MidpointRounding.AwayFromZero);
-            needed = PassesNeeded(sample.passed.Value, sample.judged.Value, tenths);
-            if (needed == 0) return;
-            t = target.Set((tenths + 1) / 10.0, t);
-            count.Set(needed.Value, t);
-        }
-        internal bool Available { get { return needed.HasValue; } }
-        internal bool Moving(double t) { return target.Moving(t) || count.Moving(t); }
-        internal void Draw(DrawingContext dc, double x, double y, double t)
-        {
-            if (needed == 0) { Art.Center(dc, Full, x, y); return; }
-            double a = target.Width(t), b = count.Width(t);
-            double w = Lead.Width + a + Middle.Width + b + End.Width + 12;
-            double scale = Math.Min(1, Width / w);
-            dc.PushTransform(new ScaleTransform(scale, scale, x, y));
-            double left = x - w / 2;
-            Art.Center(dc, Lead, left + Lead.Width / 2, y);
-            left += Lead.Width + 4 + a;
-            target.Draw(dc, left, y, t);
-            Art.Center(dc, Middle, left + Middle.Width / 2, y);
-            left += Middle.Width + 4 + b;
-            count.Draw(dc, left, y, t);
-            Art.Center(dc, End, left + 4 + End.Width / 2, y);
-            dc.Pop();
         }
     }
 
@@ -519,7 +465,7 @@ namespace QualityIsland
         static readonly Pen Foam = Art.Line(Art.Solid("#93AAFFFF"), 1.0);
         static readonly Brush Bubbles = Art.Solid("#6DE5FFFF");
         static readonly Geometry Reflection = Geometry.Parse("M 21,26 C 27,16 44,6 58,6 C 64,6 62,8 56,9 C 42,12 30,19 21,28 Z");
-        static readonly Art.Run Caption = new Art.Run("合格率", 14, Art.Solid("#EEF9FF"), true);
+        static readonly Art.Run Caption = new Art.Run("质量通过率", 13, Art.Solid("#EEF9FF"), true);
         static readonly Art.Run Percent = new Art.Run("%", 19, Art.White);
         readonly Roller rate = new Roller(32, Art.White, true);
         DrawingGroup settledText;
@@ -606,12 +552,13 @@ namespace QualityIsland
         }
         void DrawText(DrawingContext dc, double t)
         {
-            double w = rate.Width(t) + Percent.Width + 1.5;
+            double tail = rate.HasValue ? Percent.Width + 1.5 : 0;
+            double w = rate.Width(t) + tail;
             double scale = Math.Min(1, 101 * GlassScale / w);
             const double lift = 5;
             dc.PushTransform(new ScaleTransform(scale, scale, R, 54 - lift));
-            rate.Draw(dc, R + w / 2 - Percent.Width - 1.5, 52 - lift, t);
-            Art.Center(dc, Percent, R + w / 2 - Percent.Width / 2, 57.4 - lift);
+            rate.Draw(dc, R + w / 2 - tail, 52 - lift, t);
+            if (rate.HasValue) Art.Center(dc, Percent, R + w / 2 - Percent.Width / 2, 57.4 - lift);
             dc.Pop();
             Art.Center(dc, Caption, R, 83 - lift);
         }

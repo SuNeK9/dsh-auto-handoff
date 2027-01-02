@@ -1,9 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.IO.Pipes;
 using System.Net.Http;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -19,8 +17,6 @@ namespace QualityIsland
 {
     public sealed class Sample
     {
-        public string kind { get; set; }
-        public int accountIndex { get; set; }
         public string synced_at { get; set; }
         public int? passed { get; set; }
         public int? judged { get; set; }
@@ -34,13 +30,14 @@ namespace QualityIsland
     public sealed class QualityTier
     {
         public string tier { get; set; }
+        public int? concurrency { get; set; }
         public string label { get; set; }
         public double? degraded_1h_pct { get; set; }
         public double? spent_in_window { get; set; }
         public double? step_usd { get; set; }
     }
 
-    // Local activity should update even while the quality page is loading.
+    // Local activity should update even while a quality request is in flight.
     internal sealed class BusyFeed
     {
         sealed class Provider { public string id { get; set; } public int busy { get; set; } }
@@ -109,79 +106,6 @@ namespace QualityIsland
                     catch (OperationCanceledException) { return; }
                 }
             }
-        }
-    }
-
-    // The browser owns the quality sampling clock. Keep reading even with the island folded.
-    internal static class Feed
-    {
-        static NamedPipeServerStream connectedPipe;
-        static string pageUrl;
-        static int seconds;
-        static readonly object sync = new object();
-        internal static void Interval(int value)
-        {
-            lock (sync)
-            {
-                seconds = value;
-                if (connectedPipe == null) return;
-                string message = new JavaScriptSerializer().Serialize(new { pageUrl, seconds });
-                var bytes = Encoding.UTF8.GetBytes(message + "\n");
-                try { connectedPipe.Write(bytes, 0, bytes.Length); }
-                catch (IOException) { connectedPipe = null; }
-                catch (InvalidOperationException) { connectedPipe = null; }
-            }
-        }
-
-        internal static void Start(string qualityPage, Action<Sample> publish, Action<int> sampleUsage)
-        {
-            pageUrl = qualityPage;
-            int owner = Process.GetCurrentProcess().Id;
-            string file = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "feed.mjs");
-            string url = new Uri(file).AbsoluteUri.Replace("'", "%27");
-            var start = new ProcessStartInfo {
-                FileName = "ego-browser.exe",
-                Arguments = "nodejs -e \"globalThis.islandOwner=" + owner + ";await import('" + url + "')\"",
-                WorkingDirectory = Path.GetDirectoryName(file),
-                UseShellExecute = false, CreateNoWindow = true
-            };
-            var json = new JavaScriptSerializer();
-            Task.Run(async () => {
-                for (;;)
-                {
-                    try
-                    {
-                        using (var pipe = new NamedPipeServerStream("quality-island-" + owner, PipeDirection.InOut,
-                            1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
-                        using (var browser = new Process { StartInfo = start, EnableRaisingEvents = true })
-                        {
-                            var exit = new TaskCompletionSource<bool>();
-                            browser.Exited += (s, e) => exit.TrySetResult(true);
-                            var connected = pipe.WaitForConnectionAsync();
-                            browser.Start();
-                            if (await Task.WhenAny(connected, exit.Task) == connected)
-                            {
-                                await connected;
-                                lock (sync) { connectedPipe = pipe; Interval(seconds); }
-                                using (var reader = new StreamReader(pipe, Encoding.UTF8))
-                                {
-                                    string line;
-                                    while ((line = await reader.ReadLineAsync()) != null)
-                                    {
-                                        var sample = json.Deserialize<Sample>(line);
-                                        if (sample != null && sample.kind == "usage") sampleUsage(sample.accountIndex);
-                                        else publish(sample != null && sample.judged.HasValue ? sample : null);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    catch (Exception e) { Debug.WriteLine(e.Message); }
-                    finally { lock (sync) connectedPipe = null; }
-                    publish(null);
-                    await Task.Delay(5000);
-                }
-            });
         }
     }
 
@@ -307,7 +231,6 @@ namespace QualityIsland
                 File.WriteAllText(pinnedFile, island.PinnedPercent.ToString());
             };
             island.ScaleChanged += ResizeIsland;
-            island.RefreshChanged += Feed.Interval;
             island.IntervalSelected += value => {
                 Directory.CreateDirectory(Path.GetDirectoryName(sizeFile));
                 File.WriteAllText(intervalFile, value.ToString());
@@ -340,30 +263,38 @@ namespace QualityIsland
                     island.UpdateUsage(amount);
                     updateTitle();
                 })));
-            island.RefreshChanged += value => activity.SetActive(value > 0);
-            SystemEvents.DisplaySettingsChanged += Reposition;
-            Closed += (s, e) => {
-                activity.SetActive(false);
-                SystemEvents.DisplaySettingsChanged -= Reposition;
-            };
-            Loaded += (s, e) => {
-                island.Reveal();
-                Feed.Start(sources.QualityPage, sample => Dispatcher.BeginInvoke(new Action(() => {
+            QualityFeed feed = null;
+            feed = new QualityFeed(options.QualityUrl(sources), options.StatusUrl(sources),
+                options.model, options.AuthFiles(sources),
+                sample => Dispatcher.BeginInvoke(new Action(() => {
+                    island.NeedsLogin = sample == null && feed.NeedsLogin;
                     island.Update(sample);
-                    quality = sample == null ? "等待重新连接" : string.Format(
-                        "合格率 {0:0.0}%  合格/已判 {1}/{2}  未通过 {3}  判定中 {4}  {5:HH:mm:ss}",
-                        sample.pass_rate_pct, sample.passed, sample.judged, sample.failed, sample.in_progress, DateTime.Now);
-                    if (sample != null)
+                    if (sample == null) quality = island.NeedsLogin ? "质量接口 401 · 请更新账号授权" : "等待重新连接";
+                    else
                     {
+                        quality = string.Format("质量通过率 {0}  合格/已判会话 {1}/{2}  未通过 {3}  判定中 {4}  {5:HH:mm:ss}",
+                            Rate(sample.pass_rate_pct), sample.passed, sample.judged, sample.failed, sample.in_progress, DateTime.Now);
                         limit = sample.concurrency_max.HasValue ? sample.concurrency_max.Value.ToString() : "—";
                         var tier = sample.quality_tier;
                         if (tier != null && !string.IsNullOrWhiteSpace(tier.tier))
-                            quality += "  " + (tier.label ?? tier.tier) + "档 1h降智率 " + (tier.degraded_1h_pct.HasValue
-                                ? tier.degraded_1h_pct.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "%" : "—");
+                            quality += "  " + (tier.label ?? tier.tier) + "档 1h降智率 " + Rate(tier.degraded_1h_pct);
                     }
                     updateTitle();
                 })), async index => await usage.Sample(index).ConfigureAwait(false));
+            island.RefreshChanged += feed.Interval;
+            island.RefreshChanged += value => activity.SetActive(value > 0);
+            SystemEvents.DisplaySettingsChanged += Reposition;
+            Closed += (s, e) => {
+                feed.Dispose();
+                activity.SetActive(false);
+                SystemEvents.DisplaySettingsChanged -= Reposition;
             };
+            Loaded += (s, e) => island.Reveal();
+        }
+
+        static string Rate(double? pct)
+        {
+            return pct.HasValue ? pct.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "%" : "—";
         }
 
         void ResizeIsland(int percent, bool animate)

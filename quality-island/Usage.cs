@@ -9,7 +9,7 @@ using System.Web.Script.Serialization;
 
 namespace QualityIsland
 {
-    // Called by the pipe reader, never the WPF dispatcher. Each account has its
+    // Called by the sampling timer, never the WPF dispatcher. Each account has its
     // own in-flight slot; all requests share the desktop's system-proxy HTTP pool.
     internal sealed class UsageFeed
     {
@@ -25,7 +25,7 @@ namespace QualityIsland
         sealed class Model { public decimal? actual_cost { get; set; } public decimal? cost { get; set; } }
         sealed class Usage { public Model[] model_stats { get; set; } }
 
-        static readonly HttpClient client = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
+        static readonly HttpClient client = ApiHttp.Create(12);
         readonly string url, file;
         readonly string[] ids, names;
         readonly Action<long?> publish;

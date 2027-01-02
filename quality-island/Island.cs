@@ -35,7 +35,6 @@ namespace QualityIsland
         readonly ScaleTransform zoom = new ScaleTransform();
         readonly Border handleHit = new Border { Width = FoldWidth + 16, Height = FoldTop + FoldHeight, Background = Art.Solid("#01000000") };
         readonly WaterBall ball = new WaterBall();
-        readonly PassForecast forecast = new PassForecast();
         readonly Roller[] numbers = {
             new Roller(36, Art.White), new Roller(25, Art.Secondary), new Roller(36, Art.White),
             new Roller(36, Art.White), new Roller(36, Art.White), new Roller(25, Art.Secondary),
@@ -57,6 +56,7 @@ namespace QualityIsland
         string synced;
         double lastGood = -1, statusStart = -5;
         bool failed;
+        internal bool NeedsLogin;
 
         public Island()
         {
@@ -153,7 +153,8 @@ namespace QualityIsland
                 : pinned ? "Alt+单击收起" : "单击固定";
             if (failed || synced == null)
             {
-                string info = failed ? (synced == null ? "暂未连接" : "上次同步 " + synced) + "   ·   正在重试" : "正在同步…";
+                string info = NeedsLogin ? "质量接口 401 · 请更新账号授权" : failed
+                    ? (synced == null ? "暂未连接" : "上次同步 " + synced) + "   ·   正在重试" : "正在同步…";
                 var status = Art.Text(info, 16, failed ? Art.Amber : FooterInk, true);
                 Art.Center(dc, status, center, 14);
             }
@@ -166,14 +167,10 @@ namespace QualityIsland
                     hintText = new Art.Run("· 质量 " + Seconds + (Dual ? "s/号 · " : "s · ") + (HasBusyFeed ? "并发 1s · " : "") + action, 16, FooterInk, true);
                 }
                 var hint = hintText;
-                // Reserve the forecast slot so the clock stays still as the digits roll.
-                double slot = forecast.Available ? PassForecast.Width + 12 : 0;
                 const double dot = 8, gap = 9;
-                double row = slot + dot + gap + stamp.Width + gap + hint.Width;
+                double row = dot + gap + stamp.Width + gap + hint.Width;
                 dc.PushTransform(new ScaleTransform(Math.Min(1, footer.Width / row), 1, center, 14));
                 double left = center - row / 2;
-                if (forecast.Available) forecast.Draw(dc, left + PassForecast.Width / 2, 14, Now);
-                left += slot;
                 dc.DrawEllipse(Art.Green, null, new Point(left + dot / 2, 14.5), dot / 2, dot / 2);
                 double x = left + dot + gap + stamp.Width / 2;
                 double p = Art.Smooth((Now - statusStart) / .32);
@@ -206,8 +203,6 @@ namespace QualityIsland
             synced = time;
             tier.Set(sample.quality_tier, t);
             double next = ball.Set(sample.pass_rate_pct, t);
-            // Offset the forecast row slightly without delaying the main counters.
-            forecast.Set(sample, next + .03);
             next = numbers[0].Set(sample.passed, next);
             next = numbers[1].Set(sample.judged, next);
             next = numbers[2].Set(sample.failed, next);
@@ -289,7 +284,7 @@ namespace QualityIsland
             if (changingTime)
             {
                 footer.InvalidateVisual();
-                changingTime = t - statusStart < .32 || forecast.Moving(t);
+                changingTime = t - statusStart < .32;
             }
             bool animating = openness != target || rolling || t - statusStart < .94;
             frames.Interval = TimeSpan.FromMilliseconds(animating ? 15 : 32);
