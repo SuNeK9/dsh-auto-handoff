@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/auto-resume-status.png" alt="老Mon 输入栏与自动续接状态：继续按钮、18 轮、累计 1245 步、本段 17 步、142 tok/s 和 97% 缓存命中率"></p>
+
 # 老Mon插件
 
 **[下载质量灵动岛（Windows）](<downloads/质量灵动岛.zip?raw=true>)** · 鼠标移到屏幕顶部，即可查看合格率、质量档位、额度进度和并发数。[使用说明](<quality-island/>)
