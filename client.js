@@ -2970,13 +2970,15 @@ window.__ModuleLoader__.load({
         for (const listener of listeners) listener();
       }
       async function send(payload) {
-        const writing = payload.action === 'update';
+        const skipping = payload.action === 'dismissSetup';
+        const writing = payload.action === 'update' || skipping;
+        const patch = payload.patch ?? {};
         if (dead || (pending && (!writing || value.saving))) return;
         // 刚聚焦时的后台读取不能吞掉主动点击。写入仍带上用户看到的修订号。
         pending?.abort();
         const controller = pending = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 12000);
-        if (writing) publish({ saving: Object.keys(payload.patch)[0], error: '', note: '' });
+        if (writing) publish({ saving: skipping ? 'setup' : Object.keys(patch)[0], error: '', note: '' });
         try {
           const response = await fetch('api/mon-modules', { method: 'POST', credentials: 'same-origin', mode: 'same-origin',
             headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal });
@@ -2997,11 +2999,12 @@ window.__ModuleLoader__.load({
               prompts[key] = data.swarmPreview && !data.customPrompts?.includes(key) ? defaults[key] : data[key];
             }
           }
-          const savingPrompt = writing && Object.keys(promptTypes).find(key => typeof payload.patch[key] === 'string');
-          const numeric = writing && numericKeys.find(key => Object.hasOwn(payload.patch, key));
-          const ok = response.ok && !data.fault && !data.error && (!savingPrompt || prompts[savingPrompt] === payload.patch[savingPrompt]) &&
-            (!numeric || data[numeric] === payload.patch[numeric]) && (!writing || !payload.patch.automation || sameAutomation(data.automation, payload.patch.automation));
+          const savingPrompt = writing && Object.keys(promptTypes).find(key => typeof patch[key] === 'string');
+          const numeric = writing && numericKeys.find(key => Object.hasOwn(patch, key));
+          const ok = response.ok && !data.fault && !data.error && (!savingPrompt || prompts[savingPrompt] === patch[savingPrompt]) &&
+            (!numeric || data[numeric] === patch[numeric]) && (!patch.automation || sameAutomation(data.automation, patch.automation));
           publish({ revision: data.revision, values: data.values, status: data.status, unavailable: data.unavailable,
+            needsSetup: data.needsSetup === true && !data.fault, updateStatus: data.updateStatus,
             automation: data.automation, automationDefaults: data.automationDefaults, resumeStatus: data.resumeStatus,
             resumeAvailable: data.resumeAvailable, minimumSteps: data.minimumSteps, minimumStepsDefault: data.minimumStepsDefault,
             minimumTurns: data.minimumTurns, minimumTurnsDefault: data.minimumTurnsDefault,
@@ -3009,8 +3012,8 @@ window.__ModuleLoader__.load({
             tokenLimit: data.tokenLimit, handoffStepLimit: data.handoffStepLimit, limitDefaults: data.limitDefaults,
             prompts, promptDefaults: defaults, customPrompts: data.customPrompts ?? Object.keys(prompts).filter(key => prompts[key] !== defaults[key]),
             error: data.error || data.fault || (ok ? '' : '操作未确认，请刷新核对。'), stale: !!data.fault,
-            note: ok && writing && !savingPrompt ? (numeric ? numericLabels[numeric] + '已保存'
-              : payload.patch.automation ? '自动模式已保存' : '开关已保存') : '', promptSaved: ok && savingPrompt });
+            note: ok && writing && !savingPrompt && !skipping ? (numeric ? numericLabels[numeric] + '已保存'
+              : patch.automation ? '自动模式已保存' : '开关已保存') : '', promptSaved: ok && savingPrompt });
           if (ok && writing) channel?.postMessage('refresh');
         } catch (error) {
           if (!dead && pending === controller) publish({ stale: true, error: controller.signal.aborted ? '请求超时，请刷新核对，勿重复操作。' : error.message || '模块状态读取失败，请刷新。' });
@@ -3037,6 +3040,11 @@ window.__ModuleLoader__.load({
       return {
         refresh, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }, getSnapshot: () => value,
         enabled: key => !dead && value.values[key] === true,
+        async finishSetup(next) {
+          await send(next ? { action: 'update', revision: value.revision, patch: { automation: { ...next, mode: 'resume' } } }
+            : { action: 'dismissSetup' });
+          if (value.needsSetup) throw new Error(value.error || '设置尚未保存，请重试。');
+        },
         update(key, next) {
           const current = key === 'automation' || numericKeys.includes(key) ? value[key]
             : Object.hasOwn(promptTypes, key) ? value.prompts?.[key] : value.values[key];
@@ -3118,6 +3126,141 @@ window.__ModuleLoader__.load({
       const neonWord = /(?:^|[^a-z])neon(?:high|medium|mid|low)?(?![a-z])/i;
       return neonWord.test(text) || neonWord.test(text.replace(/[a-z](?=[A-Z])|[A-Z](?=[A-Z][a-z])/g, '$& '));
     }
+    // mon-first-setup:start
+    function UpdateStatus({ status }) {
+      if (!status?.current) return null;
+      const { current, phase, latest, error } = status;
+      const note = { pending: '等待检查', checking: '正在检查…', downloading: `正在安装 ${latest}…`,
+        latest: '已是最新版本', installed: `已安装 ${latest}，重开 DSH 后生效`,
+        error: `暂未更新：${error}，稍后自动重试` }[phase];
+      return h('p', { className: 'mon-version', role: 'status' }, `当前版本 ${current} · 自动更新：${note}`);
+    }
+    const firstStyle = `
+      dialog.mon-first { --ink:var(--dsw-alias-label-primary,CanvasText); --dim:var(--dsw-alias-label-secondary,color-mix(in srgb,var(--ink) 68%,transparent));
+        --edge:var(--dsw-alias-border-l3,color-mix(in srgb,var(--ink) 17%,transparent)); --teal:#087959;
+        position:fixed; inset:0; margin:auto; box-sizing:border-box; width:min(468px,calc(100vw - 24px)); max-width:none;
+        max-height:calc(100dvh - 28px); overflow:auto; overscroll-behavior:contain; padding:0; border:1px solid var(--edge);
+        border-radius:20px; box-shadow:0 24px 80px #09281c36,0 3px 12px #0c231915; background:var(--dsw-alias-bg-base,Canvas);
+        color:var(--ink); font:14px/1.55 system-ui,sans-serif; text-align:left; pointer-events:auto; -webkit-app-region:no-drag; }
+      dialog.mon-first::backdrop { background:#091d1a54; backdrop-filter:blur(4px); }
+      .mon-first form { margin:0; display:grid; gap:18px; padding:24px; }
+      .mon-first :is(h2,p) { margin:0; color:inherit; }
+      .mon-first h2 { font-size:20px; line-height:1.35; font-weight:650; }
+      .mon-first .mon-first-title { display:flex; align-items:center; gap:12px; }
+      .mon-first .mon-first-symbol { display:grid; flex:none; place-items:center; width:40px; height:40px; border-radius:13px; background:var(--teal); color:white; }
+      .mon-first small,.mon-first .mon-hint { display:block; color:var(--dim); font-size:12px; margin-top:5px; overflow-wrap:anywhere; }
+      .mon-first label { display:block; font-size:13px; font-weight:600; min-width:0; }
+      .mon-first .mon-first-pair { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); align-items:end; gap:12px; }
+      .mon-first .mon-first-pair span { line-height:40px; font-size:12px; color:var(--dim); }
+      .mon-first :is(input,select,button) { box-sizing:border-box; min-width:0; color:inherit; font:inherit; font-weight:400;
+        background:transparent; border:1px solid var(--edge); border-radius:9px; padding:8px 12px; min-height:38px; }
+      .mon-first :is(input,select) { width:100%; margin:7px 0 0; height:40px; font-size:14px; font-variant-numeric:tabular-nums; text-overflow:ellipsis; }
+      .mon-first option { color:CanvasText; background:Canvas; }
+      .mon-first :is(select,button) { cursor:pointer; }
+      .mon-first footer { display:flex; gap:10px; justify-content:flex-end; align-items:center; flex-wrap:wrap; padding-top:16px; border-top:1px solid var(--edge); }
+      .mon-first button.mon-first-save { background:var(--teal); border-color:transparent; color:white; font-weight:600; padding-inline:18px; }
+      .mon-first button.mon-first-refresh { border:0; font-size:12px; margin-right:auto; padding-inline:0; color:var(--dim); }
+      .mon-first button:enabled:hover { background-color:#81988c22; }
+      .mon-first button.mon-first-save:enabled:hover { background-color:#05634a; }
+      .mon-first :disabled { opacity:.56; cursor:default; }
+      .mon-first :focus-visible { outline:2px solid var(--dsw-alias-brand-primary,#119d77); outline-offset:2px; }
+      .mon-first [aria-invalid=true] { border-color:#ce5843; }
+      .mon-first [role=alert] { color:var(--dsw-alias-state-error-primary,#cc513f); font-size:13px; overflow-wrap:anywhere; }
+      @media (max-width:400px) { .mon-first form { padding:17px; gap:14px; } .mon-first footer { gap:7px; }
+        .mon-first .mon-first-pair { grid-template-columns:minmax(0,1fr); gap:5px; } .mon-first .mon-first-pair span { line-height:1.3; } }
+    `;
+    function FirstSetup({ store, path, load, finish }) {
+      const needed = React.useSyncExternalStore(store.subscribe, () => store.getSnapshot().needsSetup === true);
+      const [owner, setOwner] = React.useState(false);
+      // 主窗口、侧开页和热重载共用一次初始化。只有当前显示的窗口加载压缩模型目录。
+      React.useEffect(() => {
+        if (!needed) return;
+        const controller = new AbortController(), { signal } = controller;
+        let release, requested = false;
+        function show() {
+          if (requested || document.hidden) return;
+          requested = true;
+          if (!navigator.locks) return setOwner(true);
+          navigator.locks.request('mon-first:' + path, { signal }, async () => {
+            if (signal.aborted) return;
+            await store.refresh();
+            if (signal.aborted || !store.getSnapshot().needsSetup) return;
+            setOwner(true);
+            await new Promise(resolve => { release = resolve; });
+          }).catch(() => { if (!signal.aborted) setOwner(true); });
+        }
+        document.addEventListener('visibilitychange', show); show();
+        return () => { document.removeEventListener('visibilitychange', show); controller.abort(); release?.(); setOwner(false); };
+      }, [needed, store, path]);
+      return needed && owner ? h(FirstDialog, { store, path, load, finish }) : null;
+    }
+    function FirstDialog({ store, path, load, finish }) {
+      const node = React.useRef(null), title = React.useId();
+      const available = React.useSyncExternalStore(store.subscribe, () => store.getSnapshot().resumeAvailable);
+      const [draft, setDraft] = React.useState(() => {
+        const { tokenLimit, stepLimit, provider, model } = store.getSnapshot().automation;
+        return { tokenLimit, stepLimit, provider, model };
+      });
+      const [choices, setChoices] = React.useState(null), [refresh, setRefresh] = React.useState(0);
+      const [error, setError] = React.useState(''), [busy, setBusy] = React.useState(false);
+      const key = row => JSON.stringify([row.provider, row.model]);
+      const valid = n => Number.isSafeInteger(n) && n > 0;
+      const selected = choices?.some(row => key(row) === key(draft));
+      const problem = error || (!valid(draft.tokenLimit) || !valid(draft.stepLimit) ? '上下文和续接轮数须填写正整数。'
+        : !available ? '当前预设暂未提供续接服务。' : choices?.length === 0 ? '暂无可用的压缩模型。可先跳过，配置模型后再到设置里选择。' : '');
+      const canSave = !busy && selected && available && valid(draft.tokenLimit) && valid(draft.stepLimit);
+      React.useLayoutEffect(() => {
+        const dialog = node.current; dialog.showModal();
+        return () => dialog.close();
+      }, []);
+      React.useEffect(() => {
+        const controller = new AbortController();
+        setChoices(null); setError('');
+        load(controller.signal).then(items => { if (!controller.signal.aborted) setChoices(items); })
+          .catch(e => { if (!controller.signal.aborted) { setChoices([]); setError(e.message); } });
+        return () => controller.abort();
+      }, [load, refresh]);
+      function edit(patch) { setDraft(prev => ({ ...prev, ...patch })); setError(''); }
+      async function submit(skip) {
+        if (busy || (!skip && !canSave)) return;
+        setBusy(true); setError('');
+        try { await finish(skip ? null : draft); }
+        catch (e) { setError(e.message); }
+        finally { setBusy(false); }
+      }
+      const number = (name, label) => h('label', null, label, h('input', {
+        type: 'number', required: true, step: 1, min: 1, disabled: busy, value: draft[name], 'aria-invalid': !valid(draft[name]),
+        onChange: event => edit({ [name]: event.target.value === '' ? '' : Number(event.target.value) }),
+      }));
+      return h('dialog', { ref: node, className: 'mon-first', 'aria-modal': true, 'aria-labelledby': title,
+        onCancel(e) { e.preventDefault(); void submit(true); } }, h('style', null, firstStyle),
+        h('form', { onSubmit(e) { e.preventDefault(); void submit(false); } },
+          h('div', { className: 'mon-first-title' },
+            h('div', { className: 'mon-first-symbol', 'aria-hidden': true }, h('svg', { width: 24, height: 24, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' },
+              h('path', { d: 'M19 4v5h-5m5 0a8 8 0 1 0 .5 5M9.8 8.5l5 3.5-5 3.5z' }))),
+            h('div', null, h('h2', { id: title }, '设置自动续接'), h('small', null, '首次设置 · 之后可在' + path + '修改'))),
+          h('div', null, h('div', { className: 'mon-first-pair' }, number('tokenLimit', '上下文（tokens）'), h('span', null, '或'), number('stepLimit', '续接轮数')),
+            h('p', { className: 'mon-hint' }, '任一条件达到就续接。轮数分别看本段步数和助手消息条数，工具调用也可能计入。')),
+          h('div', null, h('label', null, '压缩模型',
+            h('select', { required: true, disabled: busy || !choices?.length, value: selected ? key(draft) : '',
+              onChange(e) { const [provider, model] = JSON.parse(e.target.value); edit({ provider, model }); } },
+              !selected && h('option', { value: '', disabled: true }, choices ? '请选择压缩模型' : '正在读取模型…'),
+              ...(choices ?? []).map(row => h('option', { key: key(row), value: key(row) }, `${row.name} · ${row.provider} / ${row.model}`)))),
+            h('p', { className: 'mon-hint' }, '所选模型根据可见对话和工具记录生成摘要，之后由 6.3 Astra 在原窗口继续。')),
+          problem && h('p', { role: 'alert' }, problem),
+          h('footer', null,
+            h('button', { type: 'button', className: 'mon-first-refresh', disabled: busy, onClick() { void store.refresh(); setRefresh(n => n + 1); } }, '刷新模型'),
+            h('button', { type: 'button', disabled: busy, onClick: () => submit(true) }, '跳过'),
+            h('button', { type: 'submit', className: 'mon-first-save', disabled: !canSave }, busy ? '处理中…' : '保存设置'))));
+    }
+    // mon-first-setup:end
+    async function loadSummaryOptions(signal) {
+      const response = await fetch('api/mon-modules', { method: 'POST', credentials: 'same-origin', mode: 'same-origin', signal,
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'resumeModels' }) });
+      const result = await response.json();
+      if (!response.ok || !Array.isArray(result.choices)) throw new Error(result.error || '模型目录读取失败');
+      return result.choices.filter(row => !excludedSummaryName(row.model) && !excludedSummaryName(row.name));
+    }
     function AutomationSettings({ state, modules, waiting, children }) {
       const saved = state.automation;
       const [draft, setDraft] = React.useState(null);
@@ -3132,13 +3275,8 @@ window.__ModuleLoader__.load({
         if (!resume) return;
         const controller = new AbortController();
         setChoices(null); setError('');
-        fetch('api/mon-modules', { method: 'POST', credentials: 'same-origin', mode: 'same-origin', signal: controller.signal,
-          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'resumeModels' }) })
-          .then(async response => {
-            const result = await response.json();
-            if (!response.ok || !Array.isArray(result.choices)) throw new Error(result.error || '模型目录读取失败');
-            if (!controller.signal.aborted) setChoices(result.choices.filter(row => !excludedSummaryName(row.model) && !excludedSummaryName(row.name)));
-          }).catch(e => { if (!controller.signal.aborted) setError(e.message); });
+        loadSummaryOptions(controller.signal).then(rows => { if (!controller.signal.aborted) setChoices(rows); })
+          .catch(e => { if (!controller.signal.aborted) setError(e.message); });
         return () => controller.abort();
       }, [resume, reload]);
       React.useEffect(() => {
@@ -3173,7 +3311,7 @@ window.__ModuleLoader__.load({
               ...(choices ?? []).map(item => h('option', { key: key(item), value: key(item) }, `${item.name} · ${item.provider} / ${item.model}`)))),
           h('small', null, '可见对话和工具记录将发给所选模型生成摘要，续接后仍由 6.3 Astra 工作。'),
           h('div', { className: 'mon-resume-limits' }, number('tokenLimit', '续接上下文（tokens）'), h('span', null, '或'), number('stepLimit', '续接步数')),
-          h('small', null, '任一项达到即在下一步发送前续接。续接步数看上次成功续接后的新增步数，也核对待发送的助手消息条数。累计轮数、步数不清零。'),
+          h('small', null, '任一项达到即在下一步发送前续接。首次设置的「续接轮数」即这里的续接步数，分别核对本段步数和待发送的助手消息条数。累计轮数、步数不清零。'),
           h('div', { className: 'mon-mode-actions' },
             h('button', { type: 'button', disabled: waiting, onClick: () => edit(state.automationDefaults) }, '恢复默认阈值'),
             h('button', { type: 'button', disabled: waiting, onClick: () => setReload(n => n + 1) }, '刷新模型')),
@@ -3184,8 +3322,8 @@ window.__ModuleLoader__.load({
         h('div', { className: 'mon-mode-actions' },
           h('small', { role: 'status' }, `当前：${modes[saved.mode]}`, dirty && ' · 尚未保存'),
           dirty && h('button', { type: 'button', disabled: waiting, onClick: () => setDraft(null) }, '撤销更改'),
-          h('button', { type: 'button', className: 'mon-prompt-save', disabled: waiting || !dirty || (resume && (!valid || !selected || !state.resumeAvailable)),
-            onClick: () => { void modules.update('automation', value); } }, '保存自动模式')));
+          h('button', { type: 'button', className: 'mon-prompt-save', disabled: waiting || (!dirty && !state.needsSetup) || (resume && (!valid || !selected || !state.resumeAvailable)),
+            onClick: () => { void modules.update('automation', { ...value }); } }, '保存自动模式')));
     }
 
     function ModuleSettings({ modules }) {
@@ -3194,6 +3332,11 @@ window.__ModuleLoader__.load({
       const [promptKey, selectPrompt] = React.useState('prompt');
       const [drafts, setDrafts] = React.useState({});
       React.useEffect(() => { void modules.refresh(); }, [modules]);
+      React.useEffect(() => {
+        if (!['pending', 'checking', 'downloading'].includes(state.updateStatus?.phase)) return;
+        const timer = setInterval(modules.refresh, 2500);
+        return () => clearInterval(timer);
+      }, [modules, state.updateStatus?.phase]);
       // 按角色保留草稿。只有对应原文已保存，或用户主动载入，才移除该段草稿。
       React.useEffect(() => {
         const saved = Object.keys(drafts).filter(key => drafts[key].reset
@@ -3344,6 +3487,7 @@ window.__ModuleLoader__.load({
             : state.revision == null && !state.error ? '正在读取…' : state.note),
           h('button', { type: 'button', disabled: !!state.saving, onClick: modules.refresh }, '刷新状态')),
         state.error && h('p', { role: 'alert' }, state.error),
+        h(UpdateStatus, { status: state.updateStatus }),
         info('startup'),
         promptEditor(),
         h('strong', null, '功能开关'),
@@ -4858,7 +5002,7 @@ window.__ModuleLoader__.load({
       }
     `;
 
-    function DeleteNotice({ deletion, startRows }) {
+    function DeleteNotice({ deletion, startRows, modules }) {
       React.useLayoutEffect(startRows, [startRows]);
       React.useEffect(() => deletion.reset, [deletion]);
       const { target, notice } = React.useSyncExternalStore(deletion.subscribe, deletion.getSnapshot) || {};
@@ -4874,6 +5018,7 @@ window.__ModuleLoader__.load({
         };
       }, [target]);
       return h(React.Fragment, null, h('style', null, windowStyle + rowStyle + deleteStyle),
+        modules && h(FirstSetup, { store: modules, path: '「设置 → 老Mon 模块 → 自动模式」', load: loadSummaryOptions, finish: modules.finishSetup }),
         target && h('dialog', {
           ref: dialog, className: 'dsh-ah-confirm', 'aria-labelledby': 'dsh-ah-delete-title', 'aria-modal': true,
           'aria-describedby': 'dsh-ah-delete-info dsh-ah-delete-target',

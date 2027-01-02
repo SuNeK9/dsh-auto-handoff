@@ -2,6 +2,7 @@ import { createResumeState, installResume, resumeLines, matchesModel } from './r
 import { createProgress, isAstra, automationDefaults, initialAutomation, resumeModels } from './core.js'
 import { installChildDeletion } from './delete.js'
 import { installSidebar } from './sidebar.js'
+import { installUpdater } from './updater.js'
 
 export const name = 'local-auto-resume'
 // 桌面版的压缩引擎可能仅存在于各个原生预设内，不能依赖根 compaction 服务。
@@ -38,8 +39,11 @@ export async function apply(ctx, config = {}) {
   }
   const deleteChild = installChildDeletion(ctx, unit, deleted_children, undefined, enqueue)
   const initial = config.provider && config.model ? config : initialAutomation
+  // 只看全局记录，不把注入的初始模型或单会话开关当作已保存的续接配置。
+  const { setupPending, ...saved } = records.current ?? {}
+  let needsSetup = records.setup?.dismissed !== true && (!Object.hasOwn(records, 'current') || setupPending === true)
   let settings = { enabled: true, provider: initial.provider, model: initial.model, ...automationDefaults,
-    minimumSteps: 16, minimumTurns: 1, ...records.current }
+    minimumSteps: 16, minimumTurns: 1, ...saved }
   const sidebar = await installSidebar(ctx, () => settings)
   let automation = runtime(settings)
   const sessions = { resumeCounters: createProgress() }
@@ -50,7 +54,15 @@ export async function apply(ctx, config = {}) {
   }
   installResume(ctx, sessions, controls, { automation: () => automation }, resume)
 
-  const status = () => ({ settings, last: resume.last, available: resume.available })
+  const updateStatus = installUpdater(ctx, import.meta.url)
+  const status = () => ({ settings, last: resume.last, available: resume.available, needsSetup, updateStatus: updateStatus() })
+  async function dismissSetup() {
+    if (needsSetup) {
+      await unit.putRecord('settings', 'setup', { dismissed: true })
+      needsSetup = false
+    }
+    return reply(status())
+  }
   async function preferences(body) {
     const choices = await resumeModels(ctx.llm)
     if (body.action === 'save') {
@@ -64,11 +76,15 @@ export async function apply(ctx, config = {}) {
       if (enabled && !resume.available) return error('当前宿主没有可用的续接服务。', 409)
       const next = { enabled, tokenLimit, stepLimit, minimumSteps, minimumTurns,
         provider: choice?.provider ?? settings.provider, model: choice?.model ?? settings.model }
-      await unit.putRecord('settings', 'current', next)
+      const nextAutomation = runtime(next)
+      const changed = Object.keys(nextAutomation).some(key => nextAutomation[key] !== automation[key])
+      // 原面板整表提交。只改达标线不算确认续接；确认原样默认值则算。
+      const pending = needsSetup && !changed && (minimumSteps !== settings.minimumSteps || minimumTurns !== settings.minimumTurns)
+      await unit.putRecord('settings', 'current', pending ? { ...next, setupPending: true } : next)
       settings = next
+      needsSetup = pending
       // 单独调整侧栏达标线不应取消正在生成的续接摘要。
-      const changed = runtime(settings)
-      if (Object.keys(changed).some(key => changed[key] !== automation[key])) automation = changed
+      if (changed) automation = nextAutomation
     }
     return reply({ ...status(), choices, defaults: automationDefaults })
   }
@@ -111,6 +127,7 @@ export async function apply(ctx, config = {}) {
       if (action.startsWith('sidebar')) return await sidebar(body)
       if (action === 'status' && sessionId === undefined) return reply(status())
       if (action === 'read') return await preferences(body)
+      if (action === 'dismissSetup') return await enqueue(dismissSetup)
       if (action !== 'save') {
         if (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(sessionId)) return error('会话标识无效。')
         if (action === 'deleteSubagent') {

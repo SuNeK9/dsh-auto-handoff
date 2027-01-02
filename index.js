@@ -6,6 +6,7 @@ import { createProgress, createResumeState, installResume, isAstra, resumeLines 
 import { installAstraImages, matchesModel } from './modules/astra/images.js'
 import { createPromptScope, createSidebarCheck, excludeFromSummary, installSwarm, promptModel } from './modules/swarm/index.js'
 import { openSettings } from './modules/settings/index.js'
+import { installUpdater } from './modules/resume/updater.js'
 import { Relay, changedSinceCompletion, limits, metrics, trigger } from './relay.js'
 import { installChildDeletion } from './modules/children/delete.js'
 import { installOwnership } from './modules/children/transfer.js'
@@ -321,6 +322,7 @@ export async function apply(ctx, config = {}) {
     path: '/api/auto-handoff-delete', methods: ['POST'], requestBody: 'buffered',
     fetch: remove,
   }), 'local-auto-handoff: local deletion')
+  runtime.updateStatus = installUpdater(ctx, import.meta.url)
   ctx.effect(() => settings.close)
   ctx.effect(() => ctx.connection.fetch.register({
     path: '/api/mon-modules', methods: ['POST'], requestBody: 'buffered', fetch: settings.fetch,
