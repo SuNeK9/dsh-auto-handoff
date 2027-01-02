@@ -1,4 +1,7 @@
-<p align="center"><img src="assets/auto-resume-status.png" alt="老Mon 输入栏与自动续接状态：继续按钮、18 轮、累计 1245 步、本段 17 步、142 tok/s 和 97% 缓存命中率"></p>
+<p align="center">
+  <img src="assets/auto-resume-status.png" align="middle" alt="自动续接状态栏：32 轮，3582(62) 步，123 tok/s，557M tok，缓存命中 98%，上下文占用 46%">
+  <img src="assets/auto-resume-agents.png" align="middle" alt="83 个子智能体">
+</p>
 
 # 老Mon插件
 
