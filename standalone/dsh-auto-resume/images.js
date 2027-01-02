@@ -7,7 +7,14 @@ const modelAllowsAuto = name => typeof name === 'string' && ((name.includes('6.3
 const native = 'read_image', visual = 'open_visual_file'
 const isImage = block => block?.type === 'image'
 const user = m => m?.role === 'user' && (!m.source || m.source.kind === 'user')
-const hasPhoto = m => user(m) && Array.isArray(m.content) && m.content.some(isImage)
+function hasPhoto(messages) {
+  for (let i = 0; i < messages?.length; i++) {
+    const m = messages[i]
+    if (!user(m) || !Array.isArray(m.content)) continue
+    for (let j = 0; j < m.content.length; j++) if (isImage(m.content[j])) return true
+  }
+  return false
+}
 
 // 常规请求只检查现有工具，不为每一步构造工具名集合。
 function pickWireAlias({ tools, toolHistory: history }) {
@@ -28,7 +35,7 @@ function rewrite(list, project) {
   let copy
   for (let i = 0; i < list.length; i++) {
     const item = list[i], value = project(item)
-    if (value !== item) (copy ??= list.slice())[i] = value
+    if (value !== item) (copy ??= [...list])[i] = value
   }
   return copy ? Object.freeze(copy) : list
 }
@@ -71,6 +78,7 @@ const hint = '请像查看项目文件夹里的图片一样，按只读路径调
 
 function projectPhotos(ctx, blocks) {
   // 保留图文顺序；在首个可用路径处给出一次涵盖本条所有附图的读取说明。
+  if (blocks?.length === 1 && !isImage(blocks[0])) return blocks
   let n = 0, prompted = false
   return rewrite(blocks, block => {
     if (!isImage(block)) return block
@@ -112,20 +120,22 @@ export function installAstraImages(ctx, sessions, projectPrompts) {
   ctx.on('llm/adapters-updated', () => sessions.resetModelNames())
   ctx.on('llm/stream', function (options, next) {
     if (redispatched.has(options)) return next()
-    const needsPhoto = options.messages?.some(hasPhoto)
+    // 有原生读图工具时本就需要判定路由。命中后在映射工具历史的同一遍
+    // 处理用户附图；非目标路由完全不读消息块。无工具时保留纯文本直通。
     const wireName = pickWireAlias(options)
+    const checkImages = !!wireName || hasPhoto(options.messages)
     const projected = projectPrompts?.(options)
-    if (!needsPhoto && !wireName && !projected) return next()
+    if (!checkImages && !projected) return next()
     const llm = typeof this?.stream === 'function' ? this : ctx.get('llm')
     async function* send() {
       options.signal?.throwIfAborted()
-      const astra = (needsPhoto || wireName) && await matchesModel(llm, sessions, options, modelAllowsAuto)
+      const astra = checkImages && await matchesModel(llm, sessions, options, modelAllowsAuto)
       const messages = projected ? await projected() : options.messages
       if (!astra && messages === options.messages) return yield* next()
       // Cordis 的 next() 不接收替换参数。仅投影请求重入宿主中间件一次；
       // 官方 read_image 仅在协议层使用无冲突别名，回包即时还原，不自建工具。
       const alias = astra ? wireName : null
-      const request = buildRequest(ctx, options, messages, astra && needsPhoto, alias)
+      const request = buildRequest(ctx, options, messages, astra, alias)
       redispatched.add(request)
       for await (const chunk of llm.stream(request)) yield restoreChunkToolName(chunk, alias)
     }
@@ -181,7 +191,7 @@ export function installSettlementMarks(ctx, { sessions, minimumSteps, minimumTur
           if (!mark) continue
           const text = `${mark} ${content[0].text}`
           const summary = `${mark} ${source.summary ?? content[0].text}`
-          ;(changed ??= decision.messages.slice())[i] = Object.freeze({ ...message,
+          ;(changed ??= [...decision.messages])[i] = Object.freeze({ ...message,
             source: Object.freeze({ ...source, summary: summary.length <= 120 ? summary : summary.slice(0, 119) + '…' }),
             content: Object.freeze([Object.freeze({ ...content[0], text }), ...content.slice(1)]) })
         }
@@ -214,6 +224,9 @@ function directive(content) {
   let decision
   for (const block of content) {
     if (block?.type !== 'text' || typeof block.text !== 'string') continue
+    // 所有指令都含父/主、parent/main 或 send_message 的下划线。保留 **，
+    // 因为去掉加粗符后才可能拼出完整英文单词；命中仍走原来的完整判定。
+    if (!/[父主_]|parent|main|\*\*/i.test(block.text)) continue
     const text = block.text.replace(/^Agent [^\n]+? sent a message: /, '')
       .replace(/```[\s\S]*?(?:```|$)/g, '…')
       .replace(/^[ \t]*>.*$|“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"/gm, '…')
@@ -236,23 +249,27 @@ function directive(content) {
 // 出站副本中的宿主提示，原始用户文字、工具记录、自动结算和已保存的快照保持不变。
 function projectQuiet(messages) {
   let copy
-  for (const [i, message] of messages.entries()) {
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]
+    if (message.role !== 'user') continue
     const kind = message.source?.kind
-    if (message.role !== 'user' || !['user', 'runtime-context', 'agent-message'].includes(kind) || !Array.isArray(message.content)) continue
+    if (kind !== 'user' && kind !== 'runtime-context' && kind !== 'agent-message' || !Array.isArray(message.content)) continue
+    // 非运行时消息的首块属于用户或任务本身，旧版宿主只在后续块附加汇报要求。
     let changed
-    for (const [j, block] of message.content.entries()) {
+    for (let j = kind === 'runtime-context' ? 0 : 1; j < message.content.length; j++) {
+      const block = message.content[j]
       if (block.type !== 'text' || typeof block.text !== 'string') continue
       let text = block.text
       if (kind === 'runtime-context') {
         text = text.replace(/When you finish, use send_message to send a self-contained result to the agent that delegated you\.[^\n]*/, silentText)
-      } else if (j > 0 && /^Your parent agent id is "[\w-]+"\. Before you finish, send your result to that agent with send_message\(/.test(text)) {
+      } else if (/^Your parent agent id is "[\w-]+"\. Before you finish, send your result to that agent with send_message\(/.test(text)) {
         text = text.slice(0, text.indexOf(' Before')) + ' ' + silentText
-      } else if (j > 0 && text.startsWith('Your final answer is delivered automatically if your parent is still online.')) {
+      } else if (text.startsWith('Your final answer is delivered automatically if your parent is still online.')) {
         text = silentText
       }
-      if (text !== block.text) (changed ??= message.content.slice())[j] = Object.freeze({ ...block, text })
+      if (text !== block.text) (changed ??= [...message.content])[j] = Object.freeze({ ...block, text })
     }
-    if (changed) (copy ??= messages.slice())[i] = Object.freeze({ ...message, content: Object.freeze(changed) })
+    if (changed) (copy ??= [...messages])[i] = Object.freeze({ ...message, content: Object.freeze(changed) })
   }
   return copy ? Object.freeze(copy) : messages
 }
@@ -268,6 +285,7 @@ export function installCommunication(ctx, sessions, project) {
     const floor = session.inheritedEventCount ?? (session.header?.isSeeded ? undefined : 0)
     if (!Number.isSafeInteger(floor)) return false
     const previous = cache.get(session)
+    if (previous?.floor === floor && previous.seq === session.seq) return previous.value
     const from = previous?.floor === floor && previous.seq <= session.seq ? previous.seq : floor
     let value = from > floor && previous.value
     for (let i = session.seq - 1; i >= from; --i) {

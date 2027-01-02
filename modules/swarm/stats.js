@@ -26,11 +26,19 @@ function decodeReading({ stream, usage, interrupted }) {
     const tool = record.type === 'tool-call-chunks'
     const fragments = tool ? record.args : record.texts
     if (!fragments) continue
-    let time = record.time0
-    for (let i = 0; i < fragments.length; i++) {
+    // 紧凑记录只需要两个端点；中间的每个片段无需再判空或调用 token。
+    let end = fragments.length - 1
+    const named = tool && record.name
+    if (!named) while (end >= 0 && !fragments[end]) end--
+    if (end < 0) continue
+    let time = record.time0, i = 0
+    while (first == null && i <= end) {
       if (i) time += record.dt[i - 1]
-      if (fragments[i] || (tool && record.name)) token(time)
+      if (named || fragments[i]) first = time
+      i++
     }
+    for (let j = Math.max(1, i); j <= end; j++) time += record.dt[j - 1]
+    last = time
   }
   const tokens = usage?.outputTokens ?? reported
   // 单包、零时长或无用量时，分子分母一起跳过，不能把这些 token 摊到其他步骤上。
@@ -104,13 +112,28 @@ export async function observedStats(view) {
   if (floor === 0) return totals(stats)
   const end = view.cursor + 1
   if (!natural(floor) || !natural(end) || end < floor) return
+  // 全量观察已将 monActivity 折叠至各自水位。只认与原生统计同步、同版本和同继承
+  // 边界的自身计数；旧宿主、未注册或滞后的投影仍逐页核算，不能用含继承的总值。
+  const meta = projections.meta, activity = projections.values.monActivity, row = meta?.monActivity
+  if (row?.registered && !row.error && row.stateVersion === activityProjection.stateVersion &&
+      projections.asOfSeq === view.cursor && row.seq === view.cursor && meta.sessionStats?.seq === view.cursor &&
+      meta.sessionStats.registered && activity?.floor === floor) {
+    const { ownSteps: steps, ownTurns: turns } = activity
+    if (natural(steps) && steps <= end - floor && steps <= stats.steps && stats.steps - steps <= floor &&
+        natural(turns) && turns <= stats.turns && turns <= steps && (steps === 0 || turns > 0)) return { steps, turns }
+  }
   const state = initial(floor)
+  if (!source.readEvents && !source.snapshotEvents) {
+    // 0.2 的事件数组可能已冻结，按序号读取，避免每 128 项切一次片。
+    const events = source.events
+    while (state.next < end) if (!add(state, events?.[state.next])) return
+    return totals(state)
+  }
   while (state.next < end) {
     const a = state.next, b = Math.min(end, a + 128)
-    const events = source.readEvents ? await source.readEvents(a, b)
-      : source.snapshotEvents ? source.snapshotEvents(a, b) : source.events?.slice(a, b)
+    const events = source.readEvents ? await source.readEvents(a, b) : source.snapshotEvents(a, b)
     if (events?.length !== b - a) return
-    for (const event of events) if (!add(state, event)) return
+    for (let i = 0; i < events.length; i++) if (!add(state, events[i])) return
   }
   return totals(state)
 }
@@ -197,7 +220,7 @@ export function installAgentList(ctx, { sessions, minimumSteps, minimumTurns }) 
         const stats = await readAgentStats(ctx, sessions, member.id, parentId, signal)
         const mark = agentShortfall(stats, steps, turns)
         if (!mark) continue
-        changed ??= rows.slice()
+        changed ??= [...rows]
         changed[index] = { ...row, [field]: row[field] ? `${mark} ${row[field]}` : mark }
       }
       // 仅替换成功值，交给各版本原生 schema 校验、渲染；不拼接或解析显示文本。

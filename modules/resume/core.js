@@ -67,17 +67,31 @@ export function createProgress() {
   }
 }
 
-// 到达上下文线或步数线时只需核实存在可压缩的历史。否则只读到第 N 条可见助手消息。
-// 继承消息计入待发送上限，但不增加本分支的实际完成步数；两项不能相加。
+// 同一显示面只追加时，复用已读前缀的计数。三代宿主在任意区间被替换时都会
+// 推进 replaceGeneration；位置和长度不变的单条替换也要重数。仅存数字，不保留消息。
+const visiblePrefixes = new WeakMap()
 export function shouldResume(session, { tokens, steps }, { tokenLimit, stepLimit }) {
-  const { nodes } = session.surface
-  const reached = tokens >= tokenLimit || steps >= stepLimit
-  let replies = 0
-  for (let i = 0; i < nodes.length; i++) {
-    if (!reached && replies + nodes.length - i < stepLimit) return false
-    const event = session.eventAt(nodes[i])
-    if (reached && event.type !== 'system/message' && event.data.source?.kind !== 'compact-checkpoint') return true
-    if (event.type === 'assistant/message' && ++replies >= stepLimit) return true
+  const surface = session.surface, { nodes } = surface
+  // 步数或上下文已达线时只需确认有可压缩记录，不必统计整段。
+  if (tokens >= tokenLimit || steps >= stepLimit) {
+    for (let i = 0; i < nodes.length; i++) {
+      const event = session.eventAt(nodes[i])
+      if (event.type !== 'system/message' && event.data.source?.kind !== 'compact-checkpoint') return true
+    }
+    return false
   }
-  return false
+  if (nodes.length < stepLimit) return false
+  // 继承消息也占待发送上限，与实际完成步数分别判断。设置变化可直接复用前缀。
+  const generation = surface.replaceGeneration
+  let prefix = visiblePrefixes.get(surface)
+  if (!prefix || prefix.generation !== generation || prefix.next > nodes.length) {
+    prefix = { generation, next: 0, replies: 0 }
+    if (Number.isSafeInteger(generation)) visiblePrefixes.set(surface, prefix)
+  }
+  while (prefix.replies < stepLimit && prefix.replies + nodes.length - prefix.next >= stepLimit) {
+    const event = session.eventAt(nodes[prefix.next])
+    if (event.type === 'assistant/message') prefix.replies++
+    prefix.next++
+  }
+  return prefix.replies >= stepLimit
 }

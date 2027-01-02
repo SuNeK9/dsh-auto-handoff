@@ -156,7 +156,8 @@ function chatLine({ type, data, seq, time, surfaceOp }, child, turn, turnSeq) {
   const kind = m?.source?.kind, relay = user && child && kind === 'agent-message' && m.source.form === 'relay'
   if (!Array.isArray(m?.content) || (user ? m.role !== 'user' || (kind !== 'user' && !relay)
     : m.role !== 'assistant' || kind !== 'model')) return
-  const parts = m.content.filter(b => b.type === 'text' && typeof b.text === 'string').map(b => b.text)
+  const parts = []
+  for (const block of m.content) if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
   // 0.2 把分工正文当用户输入；0.3/0.4 用 relay。剔除宿主额外拼接的发件人和回报指令块。
   if (relay && /^Agent .+ sent a message: $/.test(parts[0])) parts.shift()
   if (child && user && m.content.length > 1 && /^(Your parent agent id is |Your final answer is delivered automatically if your parent )/.test(parts.at(-1))) parts.pop()
@@ -164,12 +165,12 @@ function chatLine({ type, data, seq, time, surfaceOp }, child, turn, turnSeq) {
   if (text) return { role: m.role, messageId: m.id, text, seq, time, turn: data.turn ?? turn, turnSeq, step: data.step, ...(relay && { relay }) }
 }
 
-async function chatIndex(view, current, check) {
-  const { header } = view, child = header.origin === 'subagent', source = view.readEvents ? view : view.data ?? view
+async function chatIndex(view, current, check, prefix) {
+  const { header, revision } = view, child = header.origin === 'subagent', source = view.readEvents ? view : view.data ?? view
   const end = view.seq ?? view.cursor + 1, floor = view.inheritedEventCount ?? source.inheritedEventCount ?? 0
-  const start = current ? 0 : floor, rows = []
-  let turn, turnSeq, title, label, mode, size = 256
-  for (let a = start; a < end; a += 256) {
+  const start = prefix?.start ?? (current ? 0 : floor), added = []
+  let { turn, turnSeq, title, label, mode, size = 256 } = prefix ?? {}
+  for (let a = prefix?.end ?? start; a < end; a += 256) {
     const b = Math.min(a + 256, end)
     const events = source.readEvents ? await source.readEvents(a, b)
       : source.snapshotEvents ? source.snapshotEvents(a, b) : source.events.slice(a, b)
@@ -182,17 +183,30 @@ async function chatIndex(view, current, check) {
       else if (seq >= floor && child && type === 'subagent/descriptor') { label = data.label; mode = data.mode }
       else if (type === 'user/message' || type === 'assistant/message') {
         const row = chatLine(event, child, turn, turnSeq)
-        if (row) { rows.push(row); size += row.text.length + 128 }
+        if (row) { added.push(row); size += row.text.length + 128 }
       }
     }
     if (b < end) await new Promise(resolve => setImmediate(resolve))
   }
-  return { rows, size, header, end, floor, start, mode, title: title || label || header.id, revision: view.revision }
+  // 直到整段读取成功才合并，取消或并发查询不会改动另一页的快照。
+  const rows = !prefix ? added : added.length ? prefix.rows.concat(added) : prefix.rows
+  return { rows, size, header, end, floor, start, turn, turnSeq, mode, title, label, revision }
+}
+
+function beforeRow(rows, before) {
+  if (before == null) return rows.length
+  let lo = 0, hi = rows.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (rows[mid].seq < before) lo = mid + 1
+    else hi = mid
+  }
+  return lo
 }
 
 // 每次搜索只列一次目录。分页保存目录和下一段的原始 seq，不持有会话、观察租约或工具数据。
 export function createHistorySearch(ctx, relay) {
-  const pages = new Map(), cache = new Map(), waiting = []
+  const pages = new Map(), cache = new Map(), waiting = [], lifetimes = new WeakMap()
   const capacity = 12 * 1024 * 1024 // 按可见文本的 UTF-16 长度与消息元数据估算。
   let size = 0, busy = 0
   function remember(id, entry) {
@@ -250,8 +264,18 @@ export function createHistorySearch(ctx, relay) {
         check()
         if (relay.deleting?.has(id)) return
         const live = ctx.sessions.get(id), saved = cache.get(id)
+        let lifetime, prefix
+        if (live) {
+          lifetime = lifetimes.get(live)
+          if (!lifetime) lifetimes.set(live, lifetime = {})
+        }
         if (saved && (!current || !saved.start) && (createdAt == null || saved.header.createdAt === createdAt)) {
-          if (live && saved.header === live.header && saved.end === live.seq) return remember(id, saved)
+          // 即使复用了编号和头部，重开后的新实例也不能接着旧日志追加。
+          if (live && saved.lifetime === lifetime && saved.header === live.header &&
+              saved.floor === (live.inheritedEventCount ?? live.data?.inheritedEventCount ?? 0)) {
+            if (saved.end === live.seq) return remember(id, saved)
+            if (saved.end < live.seq) prefix = saved
+          }
           if (!live && saved.revision && (!revision || saved.revision === revision)) {
             // 续页沿用旧目录，冷记录可能已被删除。首屏全局直接使用刚枚举的修订号。
             const latest = !cursor && revision || (await ctx.sessionPersistence.stat(id, { signal }))?.revision
@@ -263,7 +287,9 @@ export function createHistorySearch(ctx, relay) {
         check()
         const source = live ?? view
         if (source.header.id !== id || (createdAt != null && source.header.createdAt !== createdAt)) return
-        return remember(id, await chatIndex(source, current, check))
+        const entry = await chatIndex(source, current, check, prefix)
+        entry.lifetime = lifetime
+        return remember(id, entry)
       } catch (error) {
         check()
         if (current) throw error
@@ -278,12 +304,12 @@ export function createHistorySearch(ctx, relay) {
         check()
         const { id } = page.ids[index]
         if (entry && !relay.deleting?.has(id)) {
-          const { rows, floor, mode, title, header } = entry
+          const { rows, floor, mode, header } = entry
+          const title = entry.title || entry.label || header.id
           const parentId = header.origin === 'subagent' ? (relay.sessions?.ownership?.headerOf(header) ?? header).parentSession : undefined
-          for (let i = rows.length - 1; i >= 0; i--) {
+          for (let i = beforeRow(rows, before) - 1; i >= 0; i--) {
             const row = rows[i]
             if (!current && row.seq < floor) break
-            if (row.seq >= before) continue
             const at = row.text.search(match)
             if (at < 0) continue
             const a = Math.max(0, at - 64), b = at + query.length + 96

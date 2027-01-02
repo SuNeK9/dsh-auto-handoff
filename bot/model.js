@@ -361,7 +361,9 @@ function visibleText(e) {
   const m = e?.type === 'user/message' ? e.data : e?.type === 'assistant/message' && !e.data?.interrupted ? e.data?.message : null
   if (!m || !Array.isArray(m.content) || (e.type === 'user/message'
     ? m.role !== 'user' || m.source?.kind !== 'user' : m.role !== 'assistant' || m.source?.kind !== 'model')) return
-  const text = m.content.filter(c => c.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n').trim()
+  const only = m.content.length === 1 && m.content[0]
+  const text = only?.type === 'text' && typeof only.text === 'string' ? only.text.trim()
+    : m.content.filter(c => c.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n').trim()
   if (!text || text.length > 100000 || sensitive(text) || !text.isWellFormed()) return
   return { role: m.role, text }
 }
@@ -371,9 +373,12 @@ async function sourceExcerpt(view, prompt, signal) {
   if (!Number.isSafeInteger(end) || end < 0) throw Error()
   const start = Math.max(0, end - 4096), recent = [], ranked = []
   const words = [...new Set(prompt.toLowerCase().match(/[a-z0-9_.-]{3,}/gu) ?? [])].slice(0, 60)
-  for (const [, pair] of prompt.matchAll(/(?=([\p{Script=Han}]{2}))/gu)) if (words.length < 60 && !words.includes(pair)) words.push(pair)
+  for (const [, pair] of prompt.matchAll(/(?=([\p{Script=Han}]{2}))/gu)) {
+    if (words.length >= 60) break
+    if (!words.includes(pair)) words.push(pair)
+  }
   let room = 12000, truncated = start > 0
-  for (let to = end; to > start;) {
+  scan: for (let to = end; to > start;) {
     signal.throwIfAborted()
     const from = Math.max(start, to - 256)
     const events = view.data?.readEvents ? await view.data.readEvents(from, to) : view.events.slice(from, to)
@@ -391,12 +396,12 @@ async function sourceExcerpt(view, prompt, signal) {
       }
       truncated = true
       // 由新到旧，同分不替换已有条目；第六条已满分时无需再排。
+      if (!words.length) break scan
       const threshold = ranked[5]?.score ?? 0
-      if (threshold === words.length) continue
       const lower = text.toLowerCase()
       let score = 0, first = lower.length
-      for (const word of words) {
-        const pos = lower.indexOf(word)
+      for (let j = 0; j < words.length && score + words.length - j > threshold; j++) {
+        const pos = lower.indexOf(words[j])
         if (pos >= 0) { score++; first = Math.min(first, pos) }
       }
       if (score <= threshold) continue
@@ -404,6 +409,7 @@ async function sourceExcerpt(view, prompt, signal) {
       ranked.push({ score, message: { role, text: text.slice(at, at + 1000).toWellFormed(), seq } })
       ranked.sort((a, b) => b.score - a.score)
       if (ranked.length > 6) ranked.pop()
+      if (ranked[5]?.score === words.length) break scan
     }
     to = from
   }

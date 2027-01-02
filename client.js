@@ -1078,7 +1078,8 @@ window.__ModuleLoader__.load({
       const edges = [r.top - box.top, box.right - r.right, box.bottom - r.bottom, r.left - box.left];
       const closest = Math.min(...edges), side = edges.indexOf(closest);
       const color = blue ? '#299cff' : red ? '#ff304c' : '#00d98c';
-      map.dataset.frame = blue ? 'blue' : red ? 'red' : 'green';
+      const tone = blue ? 'blue' : red ? 'red' : 'green';
+      if (map.dataset.frame !== tone) map.dataset.frame = tone;
       setVar(map, '--mon-rim', edges.map((gap, i) => {
         const weight = .21 / (1 + (gap / 96) ** 2);
         return `linear-gradient(${[180,270,0,90][i]}deg,${tint(color, weight)},transparent 92%)`;
@@ -1109,8 +1110,10 @@ window.__ModuleLoader__.load({
 
     function frameLights(root) {
       const sidebar = root.closest('[data-sidebar-chat]');
-      const wave = (sidebar ?? document.body).querySelector(':scope > .mon-child-wave');
-      if (wave) return { box: wave.getBoundingClientRect(), blue: true, strips: [] };
+      // 蓝框只会挂在对应宿主的直属层。:scope > 选择器在无蓝框时仍会搜索整段聊天历史。
+      for (const wave of (sidebar ?? document.body).children) {
+        if (wave.classList.contains('mon-child-wave')) return { box: wave.getBoundingClientRect(), blue: true, strips: [] };
+      }
       if (sidebar) return;
       const frame = glowFrame?.frame;
       if (!frame?.isConnected || !glowClients.size) return;
@@ -2509,9 +2512,9 @@ window.__ModuleLoader__.load({
     }
     function BotChat({ bot, data, owner, store, saving, profile, fallback, renderFactorySlot }) {
       const [, redraw] = React.useState(null);
-      const draft = store.drafts.get(bot.id) || { text: '', files: [] };
+      const savedDraft = store.drafts.get(bot.id), draft = savedDraft || { text: '', files: [] };
       const { text, files } = draft;
-      const proposal = bot.messages.findLast(m => m.proposal)?.proposal;
+      const proposal = React.useMemo(() => bot.messages.findLast(m => m.proposal)?.proposal, [bot.messages]);
       const task = !proposal ? draft.task : draft.proposal?.id === proposal.id ? draft.proposal
         : { ...scheduleDraft(proposal), id: proposal.id };
       const refs = sessionReferences(text);
@@ -2598,6 +2601,21 @@ window.__ModuleLoader__.load({
       const fill = value => { update({ text: value }); input.current?.focus(); };
       const stop = () => store.run({ action: 'stop', botId: bot.id, requestId: bot.requestId });
       const hasContent = !!(text.trim() || files.length);
+      // 流式分片只改变当前回复。历史正文、附件与活动保留原 React 子树，避免每帧重新解析所有 Markdown。
+      // 同长度替换、切换管家、编辑和任务卡片仍取当前快照；按钮闭包与本轮草稿一起失效。
+      const history = React.useMemo(() => bot.messages.map((m, i) => {
+        const mine = m.role === 'user', previous = bot.messages[i - 1];
+        return h('article', { key: `${i}-${m.at}`, className: mine ? 'mb-you' : 'mb-bot' },
+          !mine && h('header', { className: 'mb-row' }, h(BotFace, { avatar: bot.avatar, fallback, size: 26 }), h('strong', null, bot.name)),
+          m.files?.length > 0 && h(Files, { files: m.files, store, botId: bot.id, renderFactorySlot }),
+          mine ? h('div', { className: 'mb-plain' }, m.text) : h(Answer, { text: m.text, renderFactorySlot }),
+          h(Activity, { activity: bot.activities?.[i] }),
+          h('footer', { className: 'mb-row' }, h('small', null, dateLabel(m.at)), h(Copy, { text: m.text }),
+            mine && !task && iconButton('edit', '编辑', () => { fill(m.text); if (m.files) setError('仅带回文字，如需附件请重新添加。'); }, { disabled: pending || hasContent }),
+            !mine && !task && previous?.role === 'user' && !previous.files && !previous.local && i === bot.messages.length - 1 && iconButton('retry', '重新生成', () => {
+              follow.current = true; void store.run(askRequest(previous.text));
+            }, { disabled: pending || bot.busy })));
+      }), [bot, store, fallback, renderFactorySlot, pending, hasContent, !!task, savedDraft]);
       return h('div', { className: 'mb-chat' + (drag ? ' mb-drag' : ''),
         onDragOver(e) { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); e.stopPropagation(); setDrag(true); } },
         onDragLeave(e) { if (!e.currentTarget.contains(e.relatedTarget)) setDrag(false); },
@@ -2614,19 +2632,7 @@ window.__ModuleLoader__.load({
             h('h2', null, `你好，我是${bot.name}`), h('p', null, source ? '直接问这段对话，不用再贴原文。' : '问我 DSH 怎么用，或粘贴会话 ID，结合那段对话提问。'),
             ...(source ? ['总结这段对话，哪些事已经做完了？', '最后一段回答是什么意思？', '接下来我应该怎么操作？'] :
               ['第一次用 AI，Agent 是什么？我该怎么开始？', '怎样把一个项目添加到工作区？', '如何选择模型并开始新会话？', '每天早上9点提醒我喝水']).map(q => btn(q, () => fill(q), { key: q }))),
-          ...bot.messages.map((m, i) => {
-            const mine = m.role === 'user', previous = bot.messages[i - 1];
-            return h('article', { key: `${i}-${m.at}`, className: mine ? 'mb-you' : 'mb-bot' },
-              !mine && h('header', { className: 'mb-row' }, h(BotFace, { avatar: bot.avatar, fallback, size: 26 }), h('strong', null, bot.name)),
-              m.files?.length > 0 && h(Files, { files: m.files, store, botId: bot.id, renderFactorySlot }),
-              mine ? h('div', { className: 'mb-plain' }, m.text) : h(Answer, { text: m.text, renderFactorySlot }),
-              h(Activity, { activity: bot.activities?.[i] }),
-              h('footer', { className: 'mb-row' }, h('small', null, dateLabel(m.at)), h(Copy, { text: m.text }),
-                mine && !task && iconButton('edit', '编辑', () => { fill(m.text); if (m.files) setError('仅带回文字，如需附件请重新添加。'); }, { disabled: pending || hasContent }),
-                !mine && !task && previous?.role === 'user' && !previous.files && !previous.local && i === bot.messages.length - 1 && iconButton('retry', '重新生成', () => {
-                  follow.current = true; void store.run(askRequest(previous.text));
-                }, { disabled: pending || bot.busy })));
-          }),
+          history,
           bot.busy && h('article', { className: 'mb-bot' }, h('header', { className: 'mb-row' }, h(BotFace, { avatar: bot.avatar, fallback, size: 26 }),
             h('strong', null, bot.name)),
             h(Activity, { activity: progress?.activity }),
@@ -5096,14 +5102,37 @@ window.__ModuleLoader__.load({
           if (root) firstLights(root);
         }
       }
-      const relevant = n => n.nodeType === 1 && !n.matches('.mon-light-map,.mon-row-light') &&
-        (n.matches(targets) || (n.firstElementChild && n.querySelector(targets)));
-      const containsRows = nodes => Array.prototype.some.call(nodes, relevant);
+      // 目录沉底、侧栏置顶常在同一个父节点里搬动一批旧行。它们的灯、订阅、滚轮宿主都没变。
+      // 跨组搬动在旧父节点的 removedNodes 中会不匹配，仍由 sync 重新确认全部归属。
+      function changedRow(n) {
+        if (n.nodeType !== 1 || n.matches('.mon-light-map,.mon-row-light')) return false;
+        if (rows.has(n) && n.parentElement === this) {
+          if (joined.size) scheduleFit();
+          return false;
+        }
+        return n.matches(targets) || (n.firstElementChild && n.querySelector(targets));
+      }
       const observer = new MutationObserver(batch => {
         turnRails?.update(batch);
-        for (const { target, type, addedNodes, removedNodes } of batch) {
-          const layer = rows.get(target)?.layer;
-          if (type === 'attributes' || (layer && layer.parentNode !== target) || containsRows(addedNodes) || containsRows(removedNodes)) return sync();
+        for (const { target, type, attributeName, addedNodes, removedNodes } of batch) {
+          const item = rows.get(target);
+          if (type === 'attributes') {
+            // 带键主行的插槽标记不参与 ID 判定；复用时保留分组，只重查这行新位置是否可见。
+            if (attributeName === 'data-mon-session' && target.closest('[role=treeitem], [data-row-key], [data-session-id]')?.hasAttribute('data-row-key')) continue;
+            if (attributeName !== 'data-row-key' || !item || item.child || !target.matches(keyed)) return sync();
+            const id = target.dataset.rowKey.slice(8);
+            if (!id) return sync();
+            if (item.id === id) continue;
+            visible?.unobserve?.(target);
+            hide(item);
+            item.id = id;
+            if (visible) visible.observe(target);
+            else show(item);
+          } else {
+            if (Array.prototype.some.call(addedNodes, changedRow, target) || Array.prototype.some.call(removedNodes, changedRow, target)) return sync();
+            // 宿主保留行、重绘内容时直接补回原灯层，不必遍历不相干的目录和聊天正文。
+            if (item?.layer && item.layer.parentNode !== target) paint(item);
+          }
         }
       });
       const stop = glowStores.sidebar.subscribe(() => { for (const item of rows.values()) if (item.tone === 'green') paint(item); });

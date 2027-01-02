@@ -46,7 +46,7 @@ export function installSettlementMarks(ctx, { sessions, minimumSteps, minimumTur
           if (!mark) continue
           const text = `${mark} ${content[0].text}`
           const summary = `${mark} ${source.summary ?? content[0].text}`
-          ;(changed ??= decision.messages.slice())[i] = Object.freeze({ ...message,
+          ;(changed ??= [...decision.messages])[i] = Object.freeze({ ...message,
             source: Object.freeze({ ...source, summary: summary.length <= 120 ? summary : summary.slice(0, 119) + '…' }),
             content: Object.freeze([Object.freeze({ ...content[0], text }), ...content.slice(1)]) })
         }
@@ -79,6 +79,9 @@ function directive(content) {
   let decision
   for (const block of content) {
     if (block?.type !== 'text' || typeof block.text !== 'string') continue
+    // 所有指令都含父/主、parent/main 或 send_message 的下划线。保留 **，
+    // 因为去掉加粗符后才可能拼出完整英文单词；命中仍走原来的完整判定。
+    if (!/[父主_]|parent|main|\*\*/i.test(block.text)) continue
     const text = block.text.replace(/^Agent [^\n]+? sent a message: /, '')
       .replace(/```[\s\S]*?(?:```|$)/g, '…')
       .replace(/^[ \t]*>.*$|“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"/gm, '…')
@@ -101,23 +104,27 @@ function directive(content) {
 // 出站副本中的宿主提示，原始用户文字、工具记录、自动结算和已保存的快照保持不变。
 function projectQuiet(messages) {
   let copy
-  for (const [i, message] of messages.entries()) {
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]
+    if (message.role !== 'user') continue
     const kind = message.source?.kind
-    if (message.role !== 'user' || !['user', 'runtime-context', 'agent-message'].includes(kind) || !Array.isArray(message.content)) continue
+    if (kind !== 'user' && kind !== 'runtime-context' && kind !== 'agent-message' || !Array.isArray(message.content)) continue
+    // 非运行时消息的首块属于用户或任务本身，旧版宿主只在后续块附加汇报要求。
     let changed
-    for (const [j, block] of message.content.entries()) {
+    for (let j = kind === 'runtime-context' ? 0 : 1; j < message.content.length; j++) {
+      const block = message.content[j]
       if (block.type !== 'text' || typeof block.text !== 'string') continue
       let text = block.text
       if (kind === 'runtime-context') {
         text = text.replace(/When you finish, use send_message to send a self-contained result to the agent that delegated you\.[^\n]*/, silentText)
-      } else if (j > 0 && /^Your parent agent id is "[\w-]+"\. Before you finish, send your result to that agent with send_message\(/.test(text)) {
+      } else if (/^Your parent agent id is "[\w-]+"\. Before you finish, send your result to that agent with send_message\(/.test(text)) {
         text = text.slice(0, text.indexOf(' Before')) + ' ' + silentText
-      } else if (j > 0 && text.startsWith('Your final answer is delivered automatically if your parent is still online.')) {
+      } else if (text.startsWith('Your final answer is delivered automatically if your parent is still online.')) {
         text = silentText
       }
-      if (text !== block.text) (changed ??= message.content.slice())[j] = Object.freeze({ ...block, text })
+      if (text !== block.text) (changed ??= [...message.content])[j] = Object.freeze({ ...block, text })
     }
-    if (changed) (copy ??= messages.slice())[i] = Object.freeze({ ...message, content: Object.freeze(changed) })
+    if (changed) (copy ??= [...messages])[i] = Object.freeze({ ...message, content: Object.freeze(changed) })
   }
   return copy ? Object.freeze(copy) : messages
 }
@@ -133,6 +140,7 @@ export function installCommunication(ctx, sessions, project) {
     const floor = session.inheritedEventCount ?? (session.header?.isSeeded ? undefined : 0)
     if (!Number.isSafeInteger(floor)) return false
     const previous = cache.get(session)
+    if (previous?.floor === floor && previous.seq === session.seq) return previous.value
     const from = previous?.floor === floor && previous.seq <= session.seq ? previous.seq : floor
     let value = from > floor && previous.value
     for (let i = session.seq - 1; i >= from; --i) {

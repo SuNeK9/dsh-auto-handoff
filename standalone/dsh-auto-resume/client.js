@@ -838,7 +838,8 @@ window.__ModuleLoader__.load({
       const edges = [r.top - box.top, box.right - r.right, box.bottom - r.bottom, r.left - box.left];
       const closest = Math.min(...edges), side = edges.indexOf(closest);
       const color = blue ? '#299cff' : red ? '#ff304c' : '#00d98c';
-      map.dataset.frame = blue ? 'blue' : red ? 'red' : 'green';
+      const tone = blue ? 'blue' : red ? 'red' : 'green';
+      if (map.dataset.frame !== tone) map.dataset.frame = tone;
       setVar(map, '--mon-rim', edges.map((gap, i) => {
         const weight = .21 / (1 + (gap / 96) ** 2);
         return `linear-gradient(${[180,270,0,90][i]}deg,${tint(color, weight)},transparent 92%)`;
@@ -869,8 +870,10 @@ window.__ModuleLoader__.load({
 
     function frameLights(root) {
       const sidebar = root.closest('[data-sidebar-chat]');
-      const wave = (sidebar ?? document.body).querySelector(':scope > .mon-child-wave');
-      if (wave) return { box: wave.getBoundingClientRect(), blue: true, strips: [] };
+      // 蓝框只会挂在对应宿主的直属层。:scope > 选择器在无蓝框时仍会搜索整段聊天历史。
+      for (const wave of (sidebar ?? document.body).children) {
+        if (wave.classList.contains('mon-child-wave')) return { box: wave.getBoundingClientRect(), blue: true, strips: [] };
+      }
       if (sidebar) return;
       const frame = glowFrame?.frame;
       if (!frame?.isConnected || !glowClients.size) return;
@@ -2270,14 +2273,37 @@ window.__ModuleLoader__.load({
           if (root) firstLights(root);
         }
       }
-      const relevant = n => n.nodeType === 1 && !n.matches('.mon-light-map,.mon-row-light') &&
-        (n.matches(targets) || (n.firstElementChild && n.querySelector(targets)));
-      const containsRows = nodes => Array.prototype.some.call(nodes, relevant);
+      // 目录沉底、侧栏置顶常在同一个父节点里搬动一批旧行。它们的灯、订阅、滚轮宿主都没变。
+      // 跨组搬动在旧父节点的 removedNodes 中会不匹配，仍由 sync 重新确认全部归属。
+      function changedRow(n) {
+        if (n.nodeType !== 1 || n.matches('.mon-light-map,.mon-row-light')) return false;
+        if (rows.has(n) && n.parentElement === this) {
+          if (joined.size) scheduleFit();
+          return false;
+        }
+        return n.matches(targets) || (n.firstElementChild && n.querySelector(targets));
+      }
       const observer = new MutationObserver(batch => {
         turnRails?.update(batch);
-        for (const { target, type, addedNodes, removedNodes } of batch) {
-          const layer = rows.get(target)?.layer;
-          if (type === 'attributes' || (layer && layer.parentNode !== target) || containsRows(addedNodes) || containsRows(removedNodes)) return sync();
+        for (const { target, type, attributeName, addedNodes, removedNodes } of batch) {
+          const item = rows.get(target);
+          if (type === 'attributes') {
+            // 带键主行的插槽标记不参与 ID 判定；复用时保留分组，只重查这行新位置是否可见。
+            if (attributeName === 'data-mon-session' && target.closest('[role=treeitem], [data-row-key], [data-session-id]')?.hasAttribute('data-row-key')) continue;
+            if (attributeName !== 'data-row-key' || !item || item.child || !target.matches(keyed)) return sync();
+            const id = target.dataset.rowKey.slice(8);
+            if (!id) return sync();
+            if (item.id === id) continue;
+            visible?.unobserve?.(target);
+            hide(item);
+            item.id = id;
+            if (visible) visible.observe(target);
+            else show(item);
+          } else {
+            if (Array.prototype.some.call(addedNodes, changedRow, target) || Array.prototype.some.call(removedNodes, changedRow, target)) return sync();
+            // 宿主保留行、重绘内容时直接补回原灯层，不必遍历不相干的目录和聊天正文。
+            if (item?.layer && item.layer.parentNode !== target) paint(item);
+          }
         }
       });
       const stop = glowStores.sidebar.subscribe(() => { for (const item of rows.values()) if (item.tone === 'green') paint(item); });
@@ -2588,7 +2614,9 @@ window.__ModuleLoader__.load({
       let stopRows;
       frame('shell.overlay', 'mon-lights', function Overlay() {
         React.useLayoutEffect(() => {
-          const stop = stopRows = mountRowLights(signals, hover, ctx.sessions?.list, modules);
+          // 旧壳与新壳可能重叠挂载；同一文档只保留一套行灯、导航和滚轮监听。
+          stopRows?.();
+          const stop = stopRows = mountRowLights(signals, hover);
           return () => { if (stopRows === stop) { stop(); stopRows = undefined; } };
         }, []);
         return h(React.Fragment, null, h('style', null, windowStyle + rowStyle + style),

@@ -7,7 +7,14 @@ import { modelAllowsAuto } from '../../bot/policy.js'
 const native = 'read_image', visual = 'open_visual_file'
 const isImage = block => block?.type === 'image'
 const user = m => m?.role === 'user' && (!m.source || m.source.kind === 'user')
-const hasPhoto = m => user(m) && Array.isArray(m.content) && m.content.some(isImage)
+function hasPhoto(messages) {
+  for (let i = 0; i < messages?.length; i++) {
+    const m = messages[i]
+    if (!user(m) || !Array.isArray(m.content)) continue
+    for (let j = 0; j < m.content.length; j++) if (isImage(m.content[j])) return true
+  }
+  return false
+}
 
 // 常规请求只检查现有工具，不为每一步构造工具名集合。
 function pickWireAlias({ tools, toolHistory: history }) {
@@ -28,7 +35,7 @@ function rewrite(list, project) {
   let copy
   for (let i = 0; i < list.length; i++) {
     const item = list[i], value = project(item)
-    if (value !== item) (copy ??= list.slice())[i] = value
+    if (value !== item) (copy ??= [...list])[i] = value
   }
   return copy ? Object.freeze(copy) : list
 }
@@ -71,6 +78,7 @@ const hint = '请像查看项目文件夹里的图片一样，按只读路径调
 
 function projectPhotos(ctx, blocks) {
   // 保留图文顺序；在首个可用路径处给出一次涵盖本条所有附图的读取说明。
+  if (blocks?.length === 1 && !isImage(blocks[0])) return blocks
   let n = 0, prompted = false
   return rewrite(blocks, block => {
     if (!isImage(block)) return block
@@ -112,20 +120,22 @@ export function installAstraImages(ctx, sessions, projectPrompts) {
   ctx.on('llm/adapters-updated', () => sessions.resetModelNames())
   ctx.on('llm/stream', function (options, next) {
     if (redispatched.has(options)) return next()
-    const needsPhoto = options.messages?.some(hasPhoto)
+    // 有原生读图工具时本就需要判定路由。命中后在映射工具历史的同一遍
+    // 处理用户附图；非目标路由完全不读消息块。无工具时保留纯文本直通。
     const wireName = pickWireAlias(options)
+    const checkImages = !!wireName || hasPhoto(options.messages)
     const projected = projectPrompts?.(options)
-    if (!needsPhoto && !wireName && !projected) return next()
+    if (!checkImages && !projected) return next()
     const llm = typeof this?.stream === 'function' ? this : ctx.get('llm')
     async function* send() {
       options.signal?.throwIfAborted()
-      const astra = (needsPhoto || wireName) && await matchesModel(llm, sessions, options, modelAllowsAuto)
+      const astra = checkImages && await matchesModel(llm, sessions, options, modelAllowsAuto)
       const messages = projected ? await projected() : options.messages
       if (!astra && messages === options.messages) return yield* next()
       // Cordis 的 next() 不接收替换参数。仅投影请求重入宿主中间件一次；
       // 官方 read_image 仅在协议层使用无冲突别名，回包即时还原，不自建工具。
       const alias = astra ? wireName : null
-      const request = buildRequest(ctx, options, messages, astra && needsPhoto, alias)
+      const request = buildRequest(ctx, options, messages, astra, alias)
       redispatched.add(request)
       for await (const chunk of llm.stream(request)) yield restoreChunkToolName(chunk, alias)
     }
