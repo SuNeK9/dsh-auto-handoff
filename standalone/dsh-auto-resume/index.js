@@ -1,5 +1,6 @@
 import { createResumeState, installResume, resumeLines, matchesModel } from './resume.js'
 import { createProgress, isAstra, automationDefaults, initialAutomation, resumeModels } from './core.js'
+import { installChildDeletion } from './delete.js'
 import { installSidebar } from './sidebar.js'
 
 export const name = 'local-auto-resume'
@@ -25,11 +26,17 @@ function selected(ctx, agent) {
 export async function apply(ctx, config = {}) {
   // 沿用独立版 v1 的 settings.current；单会话偏好另存同表，不改变旧版设置结构。
   const unit = await ctx.storage.backend.get('json').kv.open({
-    name: 'local_auto_resume', version: 1, tables: ['settings'], hasGlobal: false,
+    name: 'local_auto_resume', version: 1, tables: ['settings', 'deleted_children'], hasGlobal: false,
   })
   let writes = Promise.resolve()
   ctx.effect(() => async () => { await writes; await unit.close() })
-  const { tables: { settings: records } } = await unit.loadAll()
+  const { tables: { settings: records, deleted_children } } = await unit.loadAll()
+  function enqueue(commit) {
+    const result = writes.then(commit)
+    writes = result.catch(() => {})
+    return result
+  }
+  const deleteChild = installChildDeletion(ctx, unit, deleted_children, undefined, enqueue)
   const initial = config.provider && config.model ? config : initialAutomation
   let settings = { enabled: true, provider: initial.provider, model: initial.model, ...automationDefaults,
     minimumSteps: 16, minimumTurns: 1, ...records.current }
@@ -106,14 +113,16 @@ export async function apply(ctx, config = {}) {
       if (action === 'read') return await preferences(body)
       if (action !== 'save') {
         if (typeof sessionId !== 'string' || !/^[a-zA-Z0-9_-]{1,160}$/.test(sessionId)) return error('会话标识无效。')
+        if (action === 'deleteSubagent') {
+          try { return reply({ ok: true, removed: await deleteChild(sessionId) }) }
+          catch (e) { return error(String(e?.message || '子代理删除失败。'), 409) }
+        }
         if (action === 'resumeLines') return reply({ sessionId, ids: await resumeLines(ctx, sessionId, sessions.resumeCounters) })
         if (action === 'status') return await sessionStatus(body)
         if (action !== 'setAuto') return error('无效的自动续接操作。')
       }
       // JSON 后端每次发布整个单元，设置和底栏写入需要共用一条提交队列。
-      const result = writes.then(() => action === 'save' ? preferences(body) : sessionStatus(body))
-      writes = result.catch(() => {})
-      return await result
+      return await enqueue(() => action === 'save' ? preferences(body) : sessionStatus(body))
     } catch (e) { return error(String(e?.message || '自动续接服务暂不可用。'), 503) }
   }
   ctx.effect(() => ctx.connection.fetch.register({

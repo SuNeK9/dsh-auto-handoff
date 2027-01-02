@@ -502,8 +502,8 @@ window.__ModuleLoader__.load({
       }
       function align() {
         const timeline = clock();
-        // 仅红框流星提速 25%（3.36 秒/圈）。所有尾片及玻璃上的倒影共用轨道时钟。
-        const rate = timeline.rate * (early ? 1.25 : 1);
+        // 绿框慢行 8.4 秒/圈，红框仍为 3.36 秒/圈；减少动态再减半。头尾和倒影共用同一相位。
+        const rate = timeline.rate * (early ? 1.25 : .5);
         if (timeline.orbitRate !== rate) {
           const now = document.timeline.currentTime ?? performance.now();
           timeline.orbitStart = now - (now - timeline.orbitStart) * timeline.orbitRate / rate;
@@ -883,6 +883,234 @@ window.__ModuleLoader__.load({
       node.className = className; node.textContent = text;
       if (tag === 'button') node.type = 'button';
       return node;
+    }
+
+    const sessionMenuStyle = `
+      .dsh-ah-session-menu { position:fixed; inset:auto; z-index:2147483647; pointer-events:auto; box-sizing:border-box;
+        width:min(238px,calc(100vw - 12px)); max-height:calc(100dvh - 12px); overflow:auto; overscroll-behavior:contain;
+        margin:0; padding:5px; color:var(--dsw-alias-label-primary,CanvasText); background:var(--dsw-alias-bg-base,Canvas);
+        border:1px solid var(--dsw-alias-border-l3,#8885); border-radius:12px; box-shadow:0 8px 30px #0003; font:inherit; text-align:start; }
+      .dsh-ah-session-menu strong,.dsh-ah-session-menu small { display:block; padding:5px 10px; font-size:12px; line-height:18px; }
+      .dsh-ah-session-menu strong { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+      .dsh-ah-session-menu small { overflow-wrap:anywhere; user-select:text; }
+      .dsh-ah-session-menu small:empty { display:none; }
+      .dsh-ah-session-menu button { display:block; width:100%; padding:6px 10px; margin:0; border:0; border-radius:7px;
+        background:transparent; color:inherit; font:inherit; font-size:14px; line-height:20px; text-align:start; cursor:pointer; }
+      .dsh-ah-session-menu button:disabled { opacity:.55; cursor:not-allowed; }
+      .dsh-ah-session-menu button:enabled:is(:hover,:focus-visible) { background:var(--dsw-alias-interactive-bg-hover,#8994a126); }
+      .dsh-ah-session-menu button:focus-visible { outline:2px solid var(--dsw-alias-brand-primary,currentColor); outline-offset:-2px; }
+      .dsh-ah-session-menu button.mon-delete { color:var(--dsw-alias-state-error-primary,#d03046); }
+    `;
+
+    function popupMenu(row, point, title, label, current, onClose, setup) {
+      const previous = document.activeElement;
+      const node = rowElement('div', 'dsh-ah-session-menu');
+      const notice = rowElement('small', '');
+      const controller = new AbortController(), { signal } = controller;
+      const capture = { capture: true, signal };
+      node.setAttribute('role', 'menu');
+      node.setAttribute('aria-label', label);
+      notice.setAttribute('role', 'status');
+      node.append(rowElement('style', '', sessionMenuStyle), rowElement('strong', '', title));
+      function close(restore = false) {
+        if (signal.aborted) return;
+        controller.abort();
+        cleanup?.();
+        node.remove();
+        onClose();
+        if (restore) {
+          const target = row.isConnected && row.tabIndex >= 0 ? row : previous;
+          if (target?.isConnected) target.focus({ preventScroll: true });
+        }
+      }
+      function position() {
+        const fit = (p, size, limit) => Math.max(6, Math.min(p, limit - size - 6));
+        node.style.left = fit(point.x, node.offsetWidth, window.innerWidth) + 'px';
+        node.style.top = fit(point.y, node.offsetHeight, window.innerHeight) + 'px';
+      }
+      function add(label, run) {
+        const button = rowElement('button', '', label);
+        button.setAttribute('role', 'menuitem');
+        button.onclick = event => {
+          event.stopPropagation();
+          if (!signal.aborted && current()) void run();
+          else close();
+        };
+        node.append(button);
+        return button;
+      }
+      const cleanup = setup({ add, close, notice, position, signal });
+      node.append(notice);
+      const outside = event => { if (!event.composedPath().includes(node)) close(); };
+      for (const type of ['pointerdown', 'click', 'focusin']) document.addEventListener(type, outside, capture);
+      const anchor = row.getBoundingClientRect();
+      document.addEventListener('scroll', event => {
+        const next = row.getBoundingClientRect();
+        if (anchor.top !== next.top || anchor.left !== next.left) outside(event);
+      }, capture);
+      for (const type of ['resize', 'blur', 'pagehide']) window.addEventListener(type, () => close(), { signal });
+      window.addEventListener('keydown', event => {
+        if (event.key === 'Tab') return close(true);
+        if (!['Escape', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault(); event.stopPropagation();
+        if (event.key === 'Escape') return close(true);
+        const items = [...node.querySelectorAll('button:enabled')];
+        const index = items.indexOf(document.activeElement);
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+          : (index + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+        items[next].focus();
+      }, capture);
+      document.body.append(node);
+      if (typeof node.showPopover === 'function') {
+        node.setAttribute('popover', 'manual');
+        try { node.showPopover(); } catch { node.removeAttribute('popover'); }
+      }
+      position();
+      node.querySelector('button:enabled').focus({ preventScroll: true });
+      return close;
+    }
+
+    // 宿主把普通的 removed 当作子代理休眠；只有删除接口确认的 ID 才能清出持久目录。
+    function clearDeletedChildren(sessions, removed) {
+      const { manager, list } = sessions;
+      const keep = row => !removed.has(row.id);
+      for (const store of manager?.projectionStores?.values() ?? []) {
+        const key = 'subagentCatalog', row = store.rows?.get(key);
+        if (!row?.value?.some(item => removed.has(item.id))) continue;
+        // 相同水位的 apply 会被忽略；沿用原来的缓存类型和 seq，不抢占下一次宿主更新。
+        store.rows.set(key, { ...row, value: row.value.filter(keep) });
+        store.changed(key);
+      }
+      for (const id of removed) {
+        manager?.addresses?.delete(id);
+        manager?.recordMutation?.({ kind: 'remove', sessionId: id });
+        sessions.handleSessionRemoved?.(id);
+      }
+      if (!list?.set) return;
+      const state = list.getSnapshot(), byId = { ...state.byId }, projectionsBySession = { ...state.projectionsBySession };
+      for (const id of removed) { delete byId[id]; delete projectionsBySession[id]; }
+      for (const [id, snap] of Object.entries(projectionsBySession)) {
+        const rows = snap.values?.subagentCatalog;
+        if (!rows?.some(item => removed.has(item.id))) continue;
+        const values = { ...snap.values, subagentCatalog: rows.filter(keep) };
+        projectionsBySession[id] = { ...snap, values };
+        if (byId[id]?.projectionValues) byId[id] = { ...byId[id], projectionValues: values };
+      }
+      list.set({ ...state, byId, projectionsBySession, ...(state.ids && { ids: state.ids.filter(id => !removed.has(id)) }) });
+    }
+
+    function childRowId(row, list) {
+      if (!row || row.closest('[inert],[aria-hidden=true]')) return;
+      if (row.hasAttribute('data-activity-row')) {
+        const id = row.dataset.activityRow;
+        if (row.closest('[data-session-panel-activities="subagents"]') && list?.getSnapshot()?.byId?.[id]?.origin === 'subagent') return id;
+        return;
+      }
+      const marker = row.querySelector('template[data-mon-child]');
+      if (marker?.closest('[role=treeitem]') === row) return marker.dataset.monChild;
+      const key = row.dataset.rowKey;
+      const id = key?.startsWith('session:') ? key.slice(8) : row.dataset.sessionId;
+      if (id && list?.getSnapshot()?.byId?.[id]?.origin === 'subagent') return id;
+    }
+
+    function leaveDeletedViews(ctx, removed) {
+      const sessions = ctx.sessions, rows = sessions.list?.getSnapshot()?.byId ?? {};
+      const workspace = ctx.get?.('uiWorkspace') ?? ctx.uiWorkspace;
+      const current = workspace?.mainReference?.sessionId ?? workspace?.selection?.getSnapshot()?.sessionId
+        ?? [...removed].find(id => rows[id]?.retainedBy?.mainView);
+      if (current && removed.has(current)) {
+        let parent = current;
+        while (removed.has(parent)) parent = rows[parent]?.parentId ?? sessions.subagentAddress?.(parent)?.parentSessionId;
+        if (parent) void workspace?.openSession?.(sessions.subagentAddress?.(parent) ?? parent);
+        else workspace?.clearMain?.();
+      }
+      const side = ctx.get?.('sidebarRight');
+      for (const owner of side?.adopted?.keys() ?? []) {
+        for (const tab of side.tabsIn(owner)) {
+          if (tab.kind !== 'subagentchat') continue;
+          const child = /^dsh-resource:\/\/subagentchat\/session\/([^?]+)/.exec(tab.contentId)?.[1];
+          if (child && removed.has(decodeURIComponent(child))) side.closeIn(owner, tab.id);
+        }
+      }
+    }
+
+    function installChildMenus(ctx, modules, otherMenu) {
+      const list = ctx.sessions?.list, pending = new Map();
+      const enabled = () => !modules.enabled || modules.enabled('manualDelete');
+      let dismiss, alert, timer, channel;
+      function clearAlert() { clearTimeout(timer); alert?.remove(); alert = undefined; }
+      function receive(ids) {
+        if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id)) return;
+        const removed = new Set(ids);
+        leaveDeletedViews(ctx, removed);
+        clearDeletedChildren(ctx.sessions, removed);
+      }
+      if (typeof window.BroadcastChannel === 'function') {
+        channel = new window.BroadcastChannel('@local/dsh-auto-resume:deleted-children');
+        channel.onmessage = event => receive(event.data);
+      }
+      async function remove(sessionId, title) {
+        if (pending.has(sessionId)) return;
+        clearAlert();
+        const controller = new AbortController();
+        pending.set(sessionId, controller);
+        try {
+          const response = await fetch('api/auto-resume', {
+            method: 'POST', mode: 'same-origin', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+            body: JSON.stringify({ action: 'deleteSubagent', sessionId }),
+          });
+          const data = await response.json().catch(() => null);
+          if (controller.signal.aborted) return;
+          if (!response.ok || !data?.ok || !Array.isArray(data.removed) || !data.removed.includes(sessionId)) {
+            throw new Error(data?.error || '未收到有效删除结果，请刷新列表核对。');
+          }
+          receive(data.removed);
+          channel?.postMessage(data.removed);
+        } catch (error) {
+          if (controller.signal.aborted) return;
+          clearAlert();
+          alert = rowElement('div', 'mon-child-delete-error', `${title}：${error.message || error}`);
+          alert.setAttribute('role', 'alert');
+          alert.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:2147483647;max-width:min(480px,90vw);padding:10px 16px;border-radius:10px;background:var(--dsw-alias-bg-base,Canvas);color:var(--dsw-alias-state-error-primary,#d03046);box-shadow:0 3px 15px #0003;overflow-wrap:anywhere;pointer-events:none';
+          document.body.append(alert);
+          timer = setTimeout(clearAlert, 5000);
+        } finally { pending.delete(sessionId); }
+      }
+      function open(event) {
+        const target = event.target;
+        if (!target?.closest || target.closest('input,textarea,select,[contenteditable]:not([contenteditable=false]),[role=textbox],.dsh-ah-session-menu')) return;
+        const row = target.closest('[data-activity-row],[role=treeitem]');
+        const id = childRowId(row, list);
+        dismiss?.();
+        if (!id) return otherMenu?.(event);
+        if (!enabled()) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        if (pending.has(id)) return;
+        const summary = list?.getSnapshot()?.byId?.[id];
+        const title = summary?.displayTitle || summary?.title || row.getAttribute('aria-label') || id;
+        let point = { x: event.clientX, y: event.clientY };
+        if (event.button !== 2 && !point.x && !point.y) {
+          const rect = row.getBoundingClientRect();
+          point = { x: rect.left, y: rect.bottom };
+        }
+        // 原生目录可在鼠标移出时自动收起；菜单保留右键时的 ID，绝不按标题重新找行。
+        const current = () => enabled() && (!row.isConnected || childRowId(row, list) === id);
+        dismiss = popupMenu(row, point, title, '子代理操作：' + title, current, () => { dismiss = undefined; }, ({ add, close }) => {
+          const item = add('删除子代理', () => { close(); void remove(id, title); });
+          item.className = 'mon-delete';
+          item.title = '停止并删除此子代理及其后代';
+          return modules.subscribe(() => { if (!enabled()) close(); });
+        });
+      }
+      const host = typeof window.addEventListener === 'function' ? window : document;
+      host.addEventListener('contextmenu', open, true);
+      return () => {
+        host.removeEventListener('contextmenu', open, true);
+        dismiss?.(); clearAlert(); channel?.close();
+        for (const controller of pending.values()) controller.abort();
+        pending.clear();
+      };
     }
 
     const rowBoundary = '[role=treeitem],[data-row-key]';
@@ -1966,7 +2194,7 @@ window.__ModuleLoader__.load({
       const modules = visualStore, signals = sessionLights(ctx.sessions, modules);
       const binding = store => store && { read:store.getSnapshot.bind(store), subscribe:store.subscribe?.bind(store) };
       visualContext = { signals, list:binding(ctx.sessions?.list), panel:binding(ctx.layout?.panelInfo) };
-      const stopMotion = mountMotion(), hover = {};
+      const stopMotion = mountMotion(), hover = {}, stopMenus = installChildMenus(ctx, modules);
       const slots = ctx.slots, actions = 'conversation.session.header.actions';
       const frame = (name, id, component) => slots.inject(name, () => slots.register({ name, id, inject: () => ({ hover }) }, component));
       const catalogView = (Catalog, props) => catalogReading(Catalog, props, modules);
@@ -1997,7 +2225,7 @@ window.__ModuleLoader__.load({
       window.addEventListener('focus', refresh);
       ctx.effect?.(() => () => {
         controller?.abort(); window.removeEventListener('focus', refresh);
-        stopRows?.(); signals.close(); disposeGlow(); stopMotion();
+        stopMenus(); stopRows?.(); signals.close(); disposeGlow(); stopMotion();
         visualListeners.clear();
       });
     }
@@ -2276,7 +2504,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'sessions', 'layout', 'uiConversation'],
+      inject: ['slots', 'sessions', 'layout', 'uiWorkspace', 'uiConversation'],
       apply(ctx) {
         installVisuals(ctx)
         for (const [name, component] of [['settings.section', Settings], ['settings.section.icon', Icon]]) {

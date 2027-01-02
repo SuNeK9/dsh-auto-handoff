@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
-import { basename, dirname, join, resolve } from 'node:path'
-import { lstat, readdir, realpath, unlink } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
+import { lstat, readdir, realpath } from 'node:fs/promises'
+import { branch, deleteLocked, generation, localLog, releaseLocal } from './modules/children/delete.js'
 
 import { observedStats } from './modules/swarm/stats.js'
 import { meetsMinimum, requiredTurns } from './modules/swarm/index.js'
 
 const safeId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,160}$/.test(id)
-const generation = /^session(?:\.v[1-9]\d*)?\.jsonl(?:\.zstd)?$/
 const bound = (registry, id) => registry.list().filter(w => w.sessionIds.includes(id))
 
 function service(ctx, name) {
@@ -82,102 +82,37 @@ function checkRunning(ctx, id) {
   if (ctx.agents.get(id)?.status === 'running') throw new Error('会话正在运行，不能删除。')
 }
 
-// 0.2/0.3 没有 deleteSession，普通会话的控制器只保留 Agent，不保留 AgentHandle。
-// 调用该实例在 Cordis 中注册的完整 teardown，让宿主关闭日志、释放写锁并注销会话。
-async function releaseLocal(ctx, id) {
-  const agent = ctx.agents.get(id)
-  if (!agent) return
-  const effects = agent.loopCtx?.fiber?._disposables
-  const label = `agentLoop.scope(${id})`
-  const dispose = Array.from(effects ?? []).find(fn => fn[Symbol.for('cordis.effect')]?.label === label)
-  if (dispose) await dispose()
-}
-
 function writeConflict(error) {
   return error?.name === 'SessionAlreadyOwnedError' || error?.constructor?.name === 'SessionAlreadyOwnedError' ||
     error?.code === 'session/writer-held' || error?.code === 'SESSION_ALREADY_OWNED'
 }
 const locked = '当前无法立即删除：会话历史的写锁已被持有。请完全退出相关 DSH 实例，重启后再试。'
 
-async function localLog(p, id, allowMissing = false) {
-  if (!p.root || !p.findLog || !p.acquireLease) throw new Error('当前存储后端不支持本地删除')
-  const selected = await p.findLog(id)
-  if (!selected && allowMissing) return
-  if (!selected) throw new Error('没有找到该会话的本地历史')
-  const root = await realpath(p.root)
-  const dir = dirname(selected.sourcePath)
-  const project = dirname(dir)
-  if (basename(dir) !== id || !generation.test(basename(selected.sourcePath)) ||
-      resolve(dirname(project)) !== resolve(p.root) || (await lstat(project)).isSymbolicLink() ||
-      (await lstat(dir)).isSymbolicLink() || dirname(dirname(await realpath(dir))) !== root) {
-    throw new Error('会话存储路径异常，未执行删除')
-  }
-  return selected
-}
-
-async function detachLocal(ctx, id) {
-  const r = ctx.workspaceRegistry
-  const cache = ctx.get?.('sessionProjectionCache')
-  await cache?.requireTable?.().delete(id)
-  if (r.pinnedSessionIds.includes(id)) await r.unpinSession(id)
-  if (r.archivedSessionIds.includes(id)) await r.unarchiveSession(id)
-  for (const workspace of bound(r, id)) await workspace.detachSession(id)
-  ctx.emit('api-session/removed', id)
-  return [id]
-}
-
-// 0.2/0.3：先锁住整组日志，再自下而上删除。任一写锁冲突时不提前删掉其它成员。
-async function lockLocal(p, id, leases, allowMissing) {
-  const selected = await localLog(p, id, allowMissing)
-  if (!selected) return { id }
-  const dir = dirname(selected.sourcePath)
-  leases.push(await p.acquireLease(id, undefined, dir))
-  const logs = (await readdir(dir, { withFileTypes: true })).filter(f => generation.test(f.name))
-  const main = basename(selected.sourcePath)
-  if (!logs.some(f => f.name === main) || logs.some(f => !f.isFile())) throw new Error('会话日志类型不匹配')
-  return { id, dir, main, logs, sourcePath: selected.sourcePath }
-}
-
 async function deleteLocal(ctx, relay, id, verify, targets = new Set([id])) {
-  const p = ctx.sessionPersistence, leases = [], plans = []
-  try {
-    for (const sid of targets) plans.push(await lockLocal(p, sid, leases, !verify))
+  return deleteLocked(ctx, targets, async plans => {
     if (verify) {
       // 同链自动清理和旧预约始终只验证、删除原先授权的单条主会话。
-      const before = await p.stat(id)
+      const before = await ctx.sessionPersistence.stat(id)
       if (before?.header?.id !== id || before.header.origin === 'subagent' || !await verify(before, plans[0].sourcePath, plans[0].logs)) return null
       requireIdle(ctx, relay, id)
       if (held(ctx, id) || !verify.commit()) return null
     } else for (const sid of targets) checkRunning(ctx, sid)
-    for (const plan of plans.reverse()) {
-      if (plan.logs) {
-        for (const f of plan.logs) if (f.name !== plan.main) await unlink(join(plan.dir, f.name))
-        await unlink(plan.sourcePath)
-      }
-      await detachLocal(ctx, plan.id)
-    }
-    return [...targets]
-  } finally { await Promise.all(leases.map(lease => lease.release())) }
+    return true
+  }, !verify)
 }
 
 // 旧端从冷热头还原子代理树。0.4 由宿主枚举，只有运行中后代可能隔着冷父时才补查冷记录。
 async function manualTargets(ctx, relay, id, native) {
-  const headers = new Map(), children = new Map(), ids = new Set([id])
+  const headers = new Map()
   const live = () => ctx.sessions.list?.() ?? []
   const member = h => h.origin === 'subagent' || native && h.origin === 'side'
   if (!native || live().some(s => member(s.header) && ctx.agents.get(s.id ?? s.header.id)?.status === 'running')) {
     for (const { header } of await ctx.sessionPersistence.list?.() ?? []) headers.set(header.id, header)
   }
   for (const s of live()) headers.set(s.id ?? s.header.id, s.header)
-  for (const [sid, raw] of headers) {
-    const h = relay.sessions?.ownership?.headerOf?.(raw) ?? raw
-    if (!member(h)) continue
-    if (!children.has(h.parentSession)) children.set(h.parentSession, [])
-    children.get(h.parentSession).push(sid)
-  }
-  for (const parent of ids) for (const child of children.get(parent) ?? []) ids.add(child)
+  const { ids, direct } = branch(headers, id, native, relay.sessions?.ownership)
   for (const sid of ids) checkRunning(ctx, sid)
-  return { ids, direct: children.get(id) ?? [] }
+  return { ids, direct }
 }
 
 async function removeManual(ctx, relay, id) {
@@ -235,11 +170,11 @@ async function removeVerified(ctx, relay, id, verify) {
   return r.deleteSession(id)
 }
 
-async function remove(ctx, relay, id, verify) {
+async function remove(ctx, relay, id, verify, child) {
   if (verify && (!safeId(id) || relay.closed || relay.deleting.size)) throw new Error('自动清理暂不可用')
   relay.deleting.add(id)
   try {
-    const removed = await (verify ? removeVerified(ctx, relay, id, verify) : removeManual(ctx, relay, id))
+    const removed = await (child ? child(id) : verify ? removeVerified(ctx, relay, id, verify) : removeManual(ctx, relay, id))
     if (verify && removed === null) return null
     if (!Array.isArray(removed) || !removed.includes(id)) throw new Error('宿主未确认删除')
     try { await relay.afterRemoval?.(removed) }
@@ -406,10 +341,10 @@ export function createDeleteReservations(ctx, relay, settings, records = {}) {
   } }
 }
 
-export function deletionEndpoint(ctx, relay, reservations) {
+export function deletionEndpoint(ctx, relay, reservations, deleteChild) {
   const pending = new Map()
-  async function direct(id) {
-    const removed = await remove(ctx, relay, id)
+  async function direct(id, child) {
+    const removed = await remove(ctx, relay, id, undefined, child)
     for (const sid of removed) await reservations?.discard?.(sid)
     return removed
   }
@@ -433,8 +368,9 @@ export function deletionEndpoint(ctx, relay, reservations) {
         return reply({ ok: true, sessionId: id, plan })
       }
       if (data.confirm === 'reserve') return reply({ error: '已停止新增删除预约。' }, 409)
-      if (data.confirm !== true || Object.keys(data).length !== 2) return reply({ error: '删除请求格式错误' }, 400)
-      if (!pending.has(id)) pending.set(id, direct(id).finally(() => pending.delete(id)))
+      const child = data.action === 'deleteSubagent' && deleteChild
+      if ((!child && data.confirm !== true) || Object.keys(data).length !== 2) return reply({ error: '删除请求格式错误' }, 400)
+      if (!pending.has(id)) pending.set(id, direct(id, child).finally(() => pending.delete(id)))
       return reply({ ok: true, removed: await pending.get(id) })
     } catch (error) { return reply({ error: writeConflict(error) ? locked : String(error?.message || error).slice(0, 450) }, 409) }
   }

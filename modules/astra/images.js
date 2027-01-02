@@ -1,3 +1,5 @@
+import { matchesModel } from '../resume/resume.js'
+export { matchesModel } from '../resume/resume.js'
 import { posix, win32 } from 'node:path'
 import { modelAllowsAuto } from '../../bot/policy.js'
 
@@ -172,23 +174,6 @@ function buildRequest(ctx, options, needsPhoto, wireName) {
     ...(toolHistory !== options.toolHistory ? { toolHistory } : {}),
     ...(toolChoice !== options.toolChoice ? { toolChoice } : {}),
   })
-}
-
-// ID 优先，其次同提供方目录；私有别名不在目录时才查精确路由。各功能各自提供匹配条件。
-export async function matchesModel(llm, sessions, { provider, model, signal }, matches) {
-  if (matches(model)) return true
-  let listed = false
-  const found = await sessions?.matchesDisplayName?.({ provider, model }, name => {
-    listed = typeof name === 'string' && !!name
-    return matches(name)
-  })
-  signal?.throwIfAborted()
-  if (listed || typeof llm?.resolveModelInfo !== 'function') return !!found
-  let row
-  try { row = await llm.resolveModelInfo(provider, model, signal) }
-  catch { /* 显示名不可用。 */ }
-  signal?.throwIfAborted()
-  return row?.provider === provider && row?.id === model && matches(row.name)
 }
 
 export function installAstraImages(ctx, sessions, projectPrompts) {

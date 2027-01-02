@@ -2,7 +2,7 @@ import { statSync } from 'node:fs'
 import { basename, dirname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-// 仅允许白名单内的 current 可执行文件；不执行 shims、不猜版本、不遍历程序、不联网。
+// 内置包与 Scoop current 共用同一组程序名；不执行 shims、不猜版本、不遍历程序、不联网。
 const files = {
   FD: 'fd/current/fd.exe', FZF: 'fzf/current/fzf.exe', RG: 'ripgrep/current/rg.exe',
   JQ: 'jq/current/jq.exe', BAT: 'bat/current/bat.exe', ZIP: '7zip/current/7z.exe',
@@ -14,7 +14,10 @@ function file(p) {
   try { return statSync(p, {throwIfNoEntry:false})?.isFile() === true } catch { return false }
 }
 export function discover(root = '', env = process.env) {
-  if (typeof root !== 'string' || (root && !localPath(root))) return {}
+  return external(root, env, Object.entries(files))
+}
+function external(root, env, entries) {
+  if (!entries.length || typeof root !== 'string' || (root && !localPath(root))) return {}
   const roots = root ? [root] : [env.SCOOP, env.SCOOP_GLOBAL]
   if (!root) {
     for (const item of (env.PATH ?? env.Path ?? '').split(';')) {
@@ -25,21 +28,35 @@ export function discover(root = '', env = process.env) {
   }
   const bins = {}
   for (const dir of new Set(roots.filter(localPath).map(normalize))) {
-    for (const [name, relative] of Object.entries(files)) {
+    for (const [name, relative] of entries) {
       const path = join(dir, 'apps', relative)
       if (!bins[name] && file(path)) bins[name] = path
     }
   }
   return bins
 }
+export function resolveTools(root = '', env = process.env) {
+  const dir = join(dirname(runner), 'bin')
+  const bins = {}
+  for (const [name, relative] of Object.entries(files)) {
+    const path = join(dir, basename(relative))
+    if (file(path)) bins[name] = path
+  }
+  // 默认只为包内缺项查找外部程序；显式配置的根则按项覆盖，不混入其它根。
+  const wanted = Object.entries(files).filter(([name]) => root || !bins[name])
+  Object.assign(bins, external(root, env, wanted))
+  const catalog = join(dir, 'machines.txt')
+  if (!bins.QEMU && file(catalog)) bins.MACHINES = catalog
+  return bins
+}
 export function actions(b) {
   return [b.FD && 'dirs', b.FD && b.FZF && 'fuzzy', b.RG && 'count', b.JQ && 'json',
-    b.BAT && 'number', b.ZIP && 'list/test', b.GH && 'repo', b.QEMU && 'machines'].filter(Boolean)
+    b.BAT && 'number', b.ZIP && 'list/test', b.GH && 'repo', (b.QEMU || b.MACHINES) && 'machines'].filter(Boolean)
 }
 // 仅在已注入的 shellEnv 作用域内注册。旧调用即使保留 resolve，关闭后也拿不到变量。
 export async function connectKit(scope, active, root) {
   if (process.platform !== 'win32' || !file(runner)) return
-  const bins = discover(root)
+  const bins = resolveTools(root)
   const features = actions(bins)
   if (!features.length) return
   const values = { DSH_LITE: runner }

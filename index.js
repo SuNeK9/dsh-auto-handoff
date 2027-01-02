@@ -4,9 +4,10 @@ import { createBotActions } from './bot/actions.js'
 import { installCompression } from './modules/lite/compact.js'
 import { createProgress, createResumeState, installResume, isAstra, resumeLines } from './modules/resume/resume.js'
 import { installAstraImages, matchesModel } from './modules/astra/images.js'
-import { createPromptScope, createSidebarCheck, installSwarm, promptModel } from './modules/swarm/index.js'
+import { createPromptScope, createSidebarCheck, excludeFromSummary, installSwarm, promptModel } from './modules/swarm/index.js'
 import { openSettings } from './modules/settings/index.js'
 import { Relay, changedSinceCompletion, limits, metrics, trigger } from './relay.js'
+import { installChildDeletion } from './modules/children/delete.js'
 import { installOwnership } from './modules/children/transfer.js'
 import { createSessions, installReceiptStream } from './sessions.js'
 import { sourceRevision, retireSource, deletionEndpoint, createDeleteReservations } from './maintenance.js'
@@ -207,7 +208,7 @@ export async function apply(ctx, config = {}) {
   const [prefs, tickets] = await Promise.allSettled([
     openSettings(ctx, runtime, limits(config)),
     Promise.resolve().then(() => ctx.storage.backend.get('json').kv.open({
-      name: 'local_auto_handoff', version: 1, tables: ['jobs', 'monitor', 'reservations', 'transfers'], hasGlobal: false,
+      name: 'local_auto_handoff', version: 1, tables: ['jobs', 'monitor', 'reservations', 'transfers', 'deleted_children'], hasGlobal: false,
     })),
   ])
   if (prefs.status === 'rejected') {
@@ -240,6 +241,11 @@ export async function apply(ctx, config = {}) {
     finally { runtime.children = await children; installing = false }
     await relay.restore(snapshot)
     sessions.ownership = installOwnership(ctx, relay, settings.minimumTurns, snapshot.tables.transfers)
+    runtime.deleteChild = installChildDeletion(ctx, unit, snapshot.tables.deleted_children, sessions.ownership, commit => {
+      const write = relay.writes.then(commit)
+      relay.writes = write.catch(report)
+      return write
+    })
     sessions.moveRuns = (parent, next, ids) => {
       runtime.children?.move(parent, next, ids)
       sessions.moveSwarm?.(parent, next, ids)
@@ -254,7 +260,12 @@ export async function apply(ctx, config = {}) {
   // 独立于 Lite，在每次会话组装时读取已提交的原文；注册随注入作用域释放。
   await ctx.inject(['systemPrompt'], scope => prompts.register(scope, settings.prompt))
   sessions.resumeReady = agent => runtime.resume.ready?.(agent) ?? false
-  await ctx.inject(['llm', 'tokenMeter'], scope => installResume(scope, sessions, relay, settings, runtime.resume))
+  const handingOver = new Set(['requesting', 'waiting', 'creating', 'sending', 'done'])
+  const resumeControls = {
+    enabled: id => !relay.closed && relay.resumeEnabled(id) && !relay.deleting.has(id) && !handingOver.has(relay.records.get(id)?.phase),
+    revision: id => relay.autoRevision(id), exclude: excludeFromSummary, pressureHandled: true,
+  }
+  await ctx.inject(['llm', 'tokenMeter'], scope => installResume(scope, sessions, resumeControls, settings, runtime.resume))
   const shortfall = installSwarm(ctx, relay, settings.swarmPrompt, settings.minimumTurns, prompts)
   installReceiptStream(ctx, relay)
   sessions.onEnd(event => { if (!relay.closed) void relay.end(event).catch(report) })
@@ -288,7 +299,7 @@ export async function apply(ctx, config = {}) {
     } catch (error) { report(error) }
   })
   let installing = true
-  const remove = settings.protectDelete(deletionEndpoint(ctx, relay, runtime.reservations))
+  const remove = settings.protectDelete(deletionEndpoint(ctx, relay, runtime.reservations, runtime.deleteChild))
   const control = endpoint(ctx, sessions, relay, runtime.reservations, shortfall)
   const actions = createBotActions(ctx, { sessions, relay, settings: settings.fetch, remove, control })
   const [butler, lite] = await Promise.all([

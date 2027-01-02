@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if ($args.Count) { throw '参数过多，请先用 help 查看格式。' }
 function Required($exe) {
-  if (!$exe -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { throw '未安装所需程序或路径已变化，请检查 Scoop 并重启宿主。' }
+  if (!$exe -or !(Test-Path -LiteralPath $exe -PathType Leaf)) { throw '未找到所需工具文件，请检查插件文件或自定义工具路径。' }
 }
 function Target([string]$name, [string]$kind) {
   if (!$name) { throw '请指定目标文件或目录。' }
@@ -27,6 +27,7 @@ switch ($Action) {
     if ($env:DSH_LITE_ZIP) { 'list 压缩包 / test 压缩包     7z 列出内容 / 检查完整性，不解包' }
     if ($env:DSH_LITE_GH) { 'repo 所有者/仓库             gh 联网查询仓库摘要，仅在得到授权时使用' }
     if ($env:DSH_LITE_QEMU) { 'machines                    QEMU 列出机型，不启动虚拟机' }
+    elseif ($env:DSH_LITE_MACHINES) { 'machines                    查阅随插件提供的 QEMU 离线机型目录' }
   }
   'dirs' {
     Required $env:DSH_LITE_FD
@@ -88,9 +89,14 @@ switch ($Action) {
     } finally { $env:GH_PROMPT_DISABLED = $prevPrompt; $env:GH_NO_UPDATE_NOTIFIER = $prevNotifier }
   }
   'machines' {
-    Required $env:DSH_LITE_QEMU
-    & $env:DSH_LITE_QEMU -machine help
-    Check $LASTEXITCODE
+    if ($env:DSH_LITE_QEMU) {
+      Required $env:DSH_LITE_QEMU
+      & $env:DSH_LITE_QEMU -machine help
+      Check $LASTEXITCODE
+    } else {
+      Required $env:DSH_LITE_MACHINES
+      Get-Content -LiteralPath $env:DSH_LITE_MACHINES -Encoding utf8
+    }
   }
   default { throw '未知操作，请使用 help。' }
 }

@@ -1,7 +1,7 @@
 {
   "name": "@local/dsh-auto-resume",
-  "version": "1.5.8",
-  "description": "自动续接独立版：6.3 Astra 主会话与各级子代理原窗口续接，含步轮达标、侧栏排序、灯效和统计。",
+  "version": "1.5.10",
+  "description": "自动续接独立版：6.3 Astra 主会话与各级子代理原窗口续接，含步轮达标、侧栏排序、子代理右键删除、灯效和统计。",
   "private": true,
   "type": "module",
   "engines": { "dsh": "0.2.1-rc.2 || 0.3.0-rc.3 || 0.4.0-rc.2" },
@@ -15,7 +15,7 @@
   },
   "files": [
     "package.json", "cordis.patch.yml", "icon.svg", "locale/zh.json", "locale/en.json", "README.md",
-    "index.js", "core.js", "resume.js", "summary.js", "stats.js", "sidebar.js", "client.js"
+    "index.js", "core.js", "resume.js", "summary.js", "stats.js", "sidebar.js", "client.js", "delete.js"
   ],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },

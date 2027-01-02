@@ -1,24 +1,54 @@
 import { summarize } from './summary.js'
-import { checkpointId } from '../swarm/stats.js'
-import { matchesModel } from '../astra/images.js'
-import { compactionFor, wrapMethod } from '../lite/compact.js'
+import { checkpointId, createProgress, isAstra, isResumeModelBlocked, shouldResume } from './core.js'
+export { automationDefaults, initialAutomation, createProgress, isAstra, isNeon, isResumeModelBlocked, resumeModels } from './core.js'
 
-export const automationDefaults = Object.freeze({ tokenLimit: 230000, stepLimit: 95 })
-export const initialAutomation = Object.freeze({ mode: 'resume', provider: 'm', model: 'group/free', ...automationDefaults })
-export const isAstra = name => typeof name === 'string' && /(?:^|\D)6\.3(?!\d)/.test(name) && /astra/i.test(name)
 const routeOf = value => value?.provider && value?.model ? { provider: value.provider, model: value.model } : undefined
 const sameRoute = (a, b) => a?.provider === b?.provider && a?.model === b?.model
-const handingOver = new Set(['requesting', 'waiting', 'creating', 'sending', 'done'])
 
-export async function resumeModels(llm) {
-  if (!llm?.listProviders) return []
-  const lists = await Promise.allSettled(llm.listProviders().map(async ({ id: provider }) => {
-    const rows = await llm.listModels(provider)
-    return rows.filter(row => row.provider === provider && row.id && !isAstra(row.name) && !isAstra(row.id)
-      && (!row.inputModalities || row.inputModalities.includes('text')))
-      .map(row => ({ provider, model: row.id, name: row.name || row.id }))
-  }))
-  return lists.flatMap(row => row.status === 'fulfilled' ? row.value : [])
+// ID 优先，其次同提供方目录；私有别名不在目录时才查精确路由。各功能各自提供匹配条件。
+export async function matchesModel(llm, sessions, { provider, model, signal }, matches) {
+  if (matches(model)) return true
+  let listed = false
+  const found = await sessions?.matchesDisplayName?.({ provider, model }, name => {
+    listed = typeof name === 'string' && !!name
+    return matches(name)
+  })
+  signal?.throwIfAborted()
+  if (listed || typeof llm?.resolveModelInfo !== 'function') return !!found
+  let row
+  try { row = await llm.resolveModelInfo(provider, model, signal) }
+  catch { /* 显示名不可用。 */ }
+  signal?.throwIfAborted()
+  return row?.provider === provider && row?.id === model && matches(row.name)
+}
+
+export function wrapMethod(object, key, factory, disposers) {
+  if (typeof object?.[key] !== 'function') return false
+  const descriptor = Object.getOwnPropertyDescriptor(object, key)
+  let proto = object, method = descriptor
+  while (!method && (proto = Object.getPrototypeOf(proto))) method = Object.getOwnPropertyDescriptor(proto, key)
+  const original = method?.value ?? object[key]
+  if (typeof original !== 'function') return false
+  const wrapped = factory(original)
+  Object.defineProperty(object, key, { configurable: true, writable: true, value: wrapped })
+  disposers.push(() => {
+    if (Object.getOwnPropertyDescriptor(object, key)?.value !== wrapped) return
+    if (descriptor) Object.defineProperty(object, key, descriptor)
+    else delete object[key]
+  })
+  return true
+}
+
+// Cordis 对每次服务读取都可能返回新代理。按原始引擎而非代理或预设名识别同一版本。
+export const originalEngine = engine => engine?.[Symbol.for('cordis.original')] ?? engine
+export function compactionFor(ctx, agent) {
+  const presets = ctx.get?.('agentPresets')
+  if (agent?.ctx && presets?.serviceFor) {
+    const local = presets.serviceFor(agent, 'compaction')
+    // 已绑定但未提供压缩的预设不借用其它作用域的引擎。
+    if (local || presets.composedPreset?.(agent.ctx) != null) return originalEngine(local)
+  }
+  return originalEngine(ctx.get ? ctx.get('compaction') : ctx.compaction)
 }
 
 // 聊天窗口可能仅加载最后一页，不能用可见行数编号。冷历史按宿主快照顺序读，不激活会话。
@@ -42,44 +72,6 @@ export async function resumeLines(ctx, sessionId, progress) {
   } finally { view[Symbol.dispose]() }
 }
 
-// 只追加本分支的累计统计。续接只移动基准，不改会话轮次、步数或历史。
-// 重启时从同一份事件流恢复基准和段键，失败、取消及仅生成摘要都不移动基准。
-export function createProgress() {
-  const progress = new WeakMap()
-  return session => {
-    let state = progress.get(session)
-    const floor = session.inheritedEventCount ?? 0
-    if (!state || state.floor !== floor || state.next > session.seq) {
-      state = { floor, next: floor, totalSteps: 0, turns: 0, baseSteps: 0, segment: null, boundaries: [],
-        get steps() { return this.totalSteps - this.baseSteps } }
-      progress.set(session, state)
-    }
-    while (state.next < session.seq) {
-      const e = session.eventAt(state.next++)
-      if (e.type === 'step/end') {
-        state.totalSteps++
-        if (state.lastTurn !== e.data.turn) state.turns++
-        state.lastTurn = e.data.turn
-      }
-      const id = checkpointId(e)
-      if (id) {
-        state.boundaries.push(id)
-        state.baseSteps = state.totalSteps
-        state.segment = `session-${id}`
-      }
-    }
-    return state
-  }
-}
-
-// 继承的助手回复可能仍在待发送历史里，但没有本分支对应的 step/end。
-// 同一条步数线独立核对可见助手消息，不能和新增步数相加，也不算进合格统计。
-function visibleReplies(session) {
-  let count = 0
-  for (const seq of session.surface.nodes) if (session.eventAt(seq).type === 'assistant/message') count++
-  return count
-}
-
 function contextTokens(ctx, session, pending) {
   const projections = ctx.sessionProjections
   const read = projections.getProjections ?? projections.snapshot
@@ -97,7 +89,7 @@ export function createResumeState() {
 
 const compatible = engine => typeof engine?.compactRegion === 'function' && typeof engine.regionDependencies === 'function'
 
-export function installResume(ctx, sessions, relay, settings, resume) {
+export function installResume(ctx, sessions, controls, settings, resume) {
   const llm = ctx.llm
   if (!ctx.tokenMeter || typeof llm?.adapterStream !== 'function') return
   // 设置页可能先于首个会话打开。读已激活的预设模块，不加载/切换用户会话。
@@ -116,7 +108,18 @@ export function installResume(ctx, sessions, relay, settings, resume) {
     return { steps, totalSteps, turns, stepLimit: settings.automation().stepLimit }
   }
   const report = (event, phase, error) => { resume.last = { ...event, phase, time: Date.now(), ...(error && { error }) } }
-  const busy = s => relay.closed || !relay.resumeEnabled(s.id) || relay.deleting.has(s.id) || handingOver.has(relay.records.get(s.id)?.phase)
+  // 仅在当前代理的续接步骤里接管原生压力触发。共享引擎只包装一次，卸载恢复方法。
+  const guarded = new WeakSet()
+  function guardPressure(engine) {
+    if (controls.pressureHandled || guarded.has(engine)) return
+    guarded.add(engine)
+    for (const key of ['compactIfNeeded', 'compactPressure']) {
+      wrapMethod(engine, key, original => function (agent, ...args) {
+        if (resume.active.has(agent) && (key === 'compactPressure' || args[0] === 'pressure')) return Promise.resolve(null)
+        return original.call(this, agent, ...args)
+      }, disposers)
+    }
+  }
   ctx.effect(() => () => {
     resume.ready = null
     delete sessions.resumeProgress
@@ -143,7 +146,9 @@ export function installResume(ctx, sessions, relay, settings, resume) {
     const first = session.eventAt(nodes[0])?.type === 'system/message' ? 1 : 0
     if (nodes.length <= first) return null
     const route = routeOf(config)
-    if (!route || await matches(route)) throw new Error('请在老Mon模块中选择另一款压缩模型')
+    if (!route || await matchesModel(llm, sessions, route, isResumeModelBlocked)) {
+      throw new Error('请在自动续接设置中重新选择压缩模型，不能使用 6.3 Astra 或 Neon 系列')
+    }
     signal.throwIfAborted()
     if (!valid()) return null
     const check = () => {
@@ -153,7 +158,7 @@ export function installResume(ctx, sessions, relay, settings, resume) {
     const local = { ctx: engine.ctx ?? ctx, regionDependencies: engine.regionDependencies, compactRange: engine.compactRange,
       routedBudgets: engine.routedBudgets?.bind(engine), pressureFailures: engine.pressureFailures,
       async summarize(input, _owner, abort) {
-        const result = await summarize(ctx, input, route, abort, resume.requests, check)
+        const result = await summarize(ctx, input, route, abort, resume.requests, check, controls.exclude)
         check()
         return result
       } }
@@ -171,12 +176,12 @@ export function installResume(ctx, sessions, relay, settings, resume) {
     if (!session.header || session.header.origin === 'side' || !session.surface?.nodes || !session.eventAt) return next()
     const config = settings.automation(), state = progress(session)
     // 关闭自动化只停止新摘要，已提交的新段不能退回旧的上游键。
-    const enabled = config.mode === 'resume' && !busy(session)
+    const enabled = config.mode === 'resume' && controls.enabled(session.id)
     if (!enabled && !state.segment) return next()
     // 开关可在查显示名、选摘要模型或等待分段结果时关闭又重开；旧步骤不能借新版本提交。
-    const revision = relay.autoRevision(session.id)
+    const revision = controls.revision(session.id)
     const valid = () => enabled && resume.ready === ready && config === settings.automation() &&
-      relay.autoRevision(session.id) === revision && !busy(session)
+      controls.revision(session.id) === revision && controls.enabled(session.id)
     const route = selected ?? routeOf(agent.model?.current?.()) ?? routeOf(session.requestHeader?.()?.config) ?? routeOf(agent.options)
     if (!await matches(route)) return next()
     signal.throwIfAborted()
@@ -188,18 +193,13 @@ export function installResume(ctx, sessions, relay, settings, resume) {
       report({ steps: state.steps, tokens: contextTokens(ctx, session, pending) }, 'error', '当前会话预设没有兼容的压缩引擎')
       return next()
     }
+    guardPressure(engine)
     resume.active.add(agent)
     try {
       const tokens = contextTokens(ctx, session, pending)
       const { steps, totalSteps, turns } = state
-      const nodes = session.surface.nodes
-      const due = tokens >= config.tokenLimit || steps >= config.stepLimit ||
-        (nodes.length >= config.stepLimit && visibleReplies(session) >= config.stepLimit)
       let compacted = false
-      if (due && nodes.some(seq => {
-        const e = session.eventAt(seq)
-        return e.type !== 'system/message' && e.data.source?.kind !== 'compact-checkpoint'
-      })) {
+      if (shouldResume(session, { tokens, steps }, config)) {
         const event = { tokens, steps, totalSteps, turns, provider: config.provider, model: config.model }
         report(event, 'running')
         try {

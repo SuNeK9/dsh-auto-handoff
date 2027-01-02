@@ -58,6 +58,7 @@ export function swarmNudge({ role, source, content }) {
     /^会话累计 \d+\/\d+ 步、\d+\/\d+ 轮，尚未达标$/.test(source.summary) &&
     content?.length === 1 && content[0]?.type === 'text' && content[0].text?.startsWith(noticePrefix + '会话累计 ')
 }
+export const excludeFromSummary = message => swarmCopy(message) || swarmNudge(message) || childNotice(message)
 function systemPart(message) {
   if (message.role === 'system' && message.source?.kind === 'system-prompt' && Array.isArray(message.source.sections)) {
     return message.source.sections.find(part => part.name === sectionName && part.state === 'active')

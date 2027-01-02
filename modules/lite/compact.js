@@ -1,8 +1,9 @@
+import { wrapMethod, compactionFor, originalEngine } from '../resume/resume.js'
+export { wrapMethod, compactionFor } from '../resume/resume.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { promptModel } from '../swarm/index.js'
 
 // 仅按实际路由 ID 或提供方目录中的真实显示名判断目标模型；不读取用户文本或提示词。
-const own = (value, key) => value && typeof value[key] === 'function'
 const route = value => value && typeof value.provider === 'string' && typeof value.model === 'string'
   ? { provider: value.provider, model: value.model } : undefined
 const current = agent => {
@@ -24,23 +25,6 @@ function blocked() {
   error.code = compressionBlockedCode
   error.compactionBlocked = true
   return error
-}
-
-export function wrapMethod(object, key, factory, disposers) {
-  if (!own(object, key)) return false
-  const descriptor = Object.getOwnPropertyDescriptor(object, key)
-  let proto = object, method = descriptor
-  while (!method && (proto = Object.getPrototypeOf(proto))) method = Object.getOwnPropertyDescriptor(proto, key)
-  const original = method?.value ?? object[key]
-  if (typeof original !== 'function') return false
-  const wrapped = factory(original)
-  Object.defineProperty(object, key, { configurable: true, writable: true, value: wrapped })
-  disposers.push(() => {
-    if (Object.getOwnPropertyDescriptor(object, key)?.value !== wrapped) return
-    if (descriptor) Object.defineProperty(object, key, descriptor)
-    else delete object[key]
-  })
-  return true
 }
 
 // 与 Basic 的摘要选路保持一致：优先已回答的请求，按精确 provider/model 应用单模型覆盖。
@@ -66,18 +50,6 @@ function permitted(ctx, session, getGate) {
     const tokens = pressure.projectedTokens === undefined ? pressure.pressureTokens : pressure.projectedTokens
     return Number.isSafeInteger(tokens) && tokens >= gate.threshold
   } catch { return false }
-}
-
-// Cordis 对每次服务读取都可能返回新代理。按原始引擎而非代理或预设名识别同一版本。
-const originalEngine = engine => engine?.[Symbol.for('cordis.original')] ?? engine
-export function compactionFor(ctx, agent) {
-  const presets = ctx.get?.('agentPresets')
-  if (agent?.ctx && presets?.serviceFor) {
-    const local = presets.serviceFor(agent, 'compaction')
-    // 已绑定但未提供压缩的预设不借用其它作用域的引擎。
-    if (local || presets.composedPreset?.(agent.ctx) != null) return originalEngine(local)
-  }
-  return originalEngine(ctx.get ? ctx.get('compaction') : ctx.compaction)
 }
 
 // 全局流与选模监听只安装一份，压缩入口按每个实际引擎安装一次。

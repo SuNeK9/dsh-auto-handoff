@@ -128,11 +128,12 @@ export async function openSettings(ctx, runtime, { tokenLimit = 240000, handoffS
     const { nativeCompactionThreshold = state.nativeCompactionThreshold, tokenLimit: nextTokenLimit = state.tokenLimit,
       handoffStepLimit: nextHandoffSteps = state.handoffStepLimit, automation: requested, ...flags } = patch
     const changedMode = requested && !sameAutomation(requested, automation())
-    if (changedMode && requested.mode === 'resume') {
+    // 只校验显式提交的续接设置；旧记录可读取，但同值重提也须满足当前目录限制。
+    if (requested?.mode === 'resume') {
       if (!runtime.resume?.available) return reject('当前宿主没有可用的自动续接服务。')
       const choices = await catalog().catch(() => [])
       if (!choices.some(row => row.provider === requested.provider && row.model === requested.model)) {
-        return reject('请从目录选择可用的非 6.3 Astra 压缩模型。', 400)
+        return reject('请从目录选择可用的压缩模型，不能使用 6.3 Astra 或 Neon 系列。', 400)
       }
     }
     const nextAutomation = changedMode ? requested : state.automation

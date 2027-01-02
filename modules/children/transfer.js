@@ -1,3 +1,4 @@
+import { bindCatalog, wrap } from './delete.js'
 import { catalog, id, readProjections, service } from './evidence.js'
 import { ownStats, observedStats } from '../swarm/stats.js'
 import { meetsMinimum, requiredTurns } from '../swarm/index.js'
@@ -15,21 +16,6 @@ function finished(values, stats, turns, steps) {
   const { subagentTiming: timing, inbox, goal } = values ?? {}
   return timing?.lastTurnCompleted === true && !timing.active && mailboxEmpty(inbox) &&
     (goal?.goal ?? goal?.current)?.phase !== 'active' && stats && meetsMinimum(stats, turns, steps)
-}
-
-// 保留 Cordis 的原始 this、服务生命周期及可释放的 Session 观察租约。
-function wrap(obj, key, factory, dispose) {
-  if (typeof obj?.[key] !== 'function') return
-  const descriptor = Object.getOwnPropertyDescriptor(obj, key)
-  let proto = obj, method = descriptor
-  while (!method && (proto = Object.getPrototypeOf(proto))) method = Object.getOwnPropertyDescriptor(proto, key)
-  const value = factory(method.value)
-  Object.defineProperty(obj, key, { configurable: true, writable: true, value })
-  dispose.push(() => {
-    if (Object.getOwnPropertyDescriptor(obj, key)?.value !== value) return
-    if (descriptor) Object.defineProperty(obj, key, descriptor)
-    else delete obj[key]
-  })
 }
 
 export function installOwnership(ctx, relay, minimumTurns, transfers = {}) {
@@ -113,16 +99,18 @@ export function installOwnership(ctx, relay, minimumTurns, transfers = {}) {
       ...(ctx.sessionProjections.onEventChanged ? { changes: [{ key, val: value }] } : { key, value }),
     })
   }
+  let visible = () => true
   function project(header, snap) {
     const rows = snap?.values?.subagentCatalog
     if (!Array.isArray(rows) || !header) return snap
     const own = incoming.get(header.id)
     const keep = rows.filter(row => {
+      if (!visible(row)) return false
       const link = owners.get(row.id)
       return !link || row.createdAt !== link.createdAt || !link.parents.includes(header.id)
     })
     for (const row of own?.values() ?? []) {
-      if (row.parentAt === header.createdAt && owners.get(row.id) === row && !keep.some(r => r.id === row.id)) keep.push(entry(row))
+      if (visible(row) && row.parentAt === header.createdAt && owners.get(row.id) === row && !keep.some(r => r.id === row.id)) keep.push(entry(row))
     }
     const links = own && moved(header)
     if (!links?.length && keep.length === rows.length && keep.every((r, i) => r === rows[i])) return snap
@@ -137,13 +125,7 @@ export function installOwnership(ctx, relay, minimumTurns, transfers = {}) {
       if (bound(obj, key)) return
       wrap(obj, key, original => { const fn = factory(original); wrapped.add(fn); return fn }, disposers)
     }
-    hook(query, 'observeSession', original => async function (...args) {
-      const view = await original.apply(this, args)
-      const header = headerOf(view.header), projections = project(header, view.projections)
-      if (header === view.header && projections === view.projections) return view
-      return Object.create(view, { header: { value: header, enumerable: true }, projections: { value: projections, enumerable: true },
-        [Symbol.dispose]: { value: () => view[Symbol.dispose]?.() } })
-    })
+    bindCatalog(ctx, hook, headerOf, project)
     hook(query, 'listSessions', original => async function (...args) {
       const list = await original.apply(this, args)
       return list.map(row => { const header = headerOf(row.header); return header === row.header ? row : { ...row, header } })
@@ -156,17 +138,6 @@ export function installOwnership(ctx, relay, minimumTurns, transfers = {}) {
         return (await original.apply(this, args)).map(headerOf)
       })
     }
-    // 0.2 的 api-session.list 对驻留和冷会话分别走两个服务的 cachedSnapshot。
-    const projectRead = original => function (s, ...args) {
-      return project(s?.header ?? s, original.call(this, s, ...args))
-    }
-    for (const key of ['getProjections','snapshot','getProjectionsFromCache','cachedSnapshot']) {
-      hook(ctx.sessionProjections, key, projectRead)
-    }
-    hook(service(ctx, 'sessionProjectionCache'), 'cachedSnapshot', projectRead)
-    hook(manager?.host, 'catalogOf', original => function (s) {
-      return project(s.header, { values: { subagentCatalog: original.call(this, s) } }).values.subagentCatalog
-    })
     // 0.2 的子任务正文已有旧父 ID；将它作为本子对现父的旧地址。仍走宿主的双向成员检查。
     hook(manager, 'sendMessage', original => function (sender, target, ...args) {
       const link = owners.get(sender.id)
@@ -277,5 +248,6 @@ export function installOwnership(ctx, relay, minimumTurns, transfers = {}) {
     const members = migration?.children.map(row => row.id).join('、')
     return members ? '\n子代理移植：原分工已随原编号转入本会话：' + members + '。工作自动延续，无需重复委派。' : ''
   }
-  return { begin, prepare, commit, headerOf, notice, forget }
+  return { begin, prepare, commit, headerOf, notice, forget,
+    filterCatalog(filter) { visible = filter; bind() } }
 }

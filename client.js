@@ -64,6 +64,17 @@ window.__ModuleLoader__.load({
       } catch { /* 存储不可用时保守地启用新身份。 */ }
     }
 
+    // 只合并连续切换中短暂停留的底栏读数与玻璃测绘。正文、选择、草稿及用户操作仍由宿主立即处理。
+    const switchSettle = 64;
+    let lastMain, lastMount = -Infinity, paintAfter = 0;
+    function enterMain(id) {
+      const now = performance.now();
+      const rapid = id !== lastMain && now - lastMount < 150;
+      lastMain = id;
+      lastMount = now;
+      paintAfter = rapid ? now + switchSettle : 0;
+      return rapid;
+    }
     function observe(ctx, sessionId, publish, resume, modules, signals) {
       let minimum = modules?.getSnapshot().minimumSteps;
       let mode = modules?.getSnapshot().automation?.mode, available = modules?.getSnapshot().resumeAvailable;
@@ -499,11 +510,9 @@ window.__ModuleLoader__.load({
       .mon-window-glow > .mon-comet-tail:nth-of-type(3n)::before { transform:scaleY(-1); }
       .mon-window-glow > .mon-comet-head::before { inset:-11px -7px -11px -15px;
         background:var(--ah-mist,radial-gradient(ellipse 17% 32% at 81.25% 50%,var(--ah-head,#abffdc,#11f29da8) 50%,transparent)) right center / 200% 100% no-repeat; }
-      @media (prefers-reduced-motion:reduce) {
-        .mon-bit-edge::before { animation-duration:7.2s; }
-        .mon-bit-edge > b { animation-duration:4.6s; }
-        .mon-bit-edge::after { animation-duration:3.36s; }
-      }
+      :root[data-mon-reduced-motion] .mon-bit-edge::before { animation-duration:7.2s; }
+      :root[data-mon-reduced-motion] .mon-bit-edge > b { animation-duration:4.6s; }
+      :root[data-mon-reduced-motion] .mon-bit-edge::after { animation-duration:3.36s; }
       @media (forced-colors:active) {
         .mon-window-glow[data-early] > :is(i,.mon-bit-edge) { display:none; }
         .mon-window-glow:not([data-early]), .mon-window-glow[data-early] .mon-window-pulse { display:none; }
@@ -585,11 +594,9 @@ window.__ModuleLoader__.load({
       @keyframes mon-glint { 0%,42%,100% { opacity:0; } 14% { opacity:calc(var(--ah-peak) * .38); }
         21% { opacity:0; } 27% { opacity:calc(var(--ah-peak) * .2); } }
       @keyframes mon-echo { from { opacity:var(--ah-peak); } to { opacity:0; } }
-      @media (prefers-reduced-motion:reduce) {
-        .mon-light-map { --ah-period:4s; }
-        .mon-light-map[data-frame=blue]::after { animation-duration:6.8s; }
-        .mon-light-map > .mon-ref-bits { animation-duration:7.2s; }
-      }
+      :root[data-mon-reduced-motion] .mon-light-map { --ah-period:4s; }
+      :root[data-mon-reduced-motion] .mon-light-map[data-frame=blue]::after { animation-duration:6.8s; }
+      :root[data-mon-reduced-motion] .mon-light-map > .mon-ref-bits { animation-duration:7.2s; }
       .dsh-auto-handoff button.ah-auto { --ah-fill:#c32e42;
         position:relative; isolation:isolate; color:#fff; font-weight:600; padding-inline:10px;
         border-color:transparent; background:var(--ah-fill); background-clip:border-box;
@@ -614,7 +621,7 @@ window.__ModuleLoader__.load({
         animation:mon-breathe var(--ah-period) linear infinite; }
       .dsh-auto-handoff button.ah-auto[aria-pressed=false] .ah-sheen { opacity:.64; }
       .dsh-auto-handoff button.ah-auto[aria-pressed=false]::after { --ah-peak:.32; }
-      @media (prefers-reduced-motion:reduce) { .dsh-auto-handoff[data-auto] { --ah-period:4s; } }
+      :root[data-mon-reduced-motion] .dsh-auto-handoff[data-auto] { --ah-period:4s; }
       .dsh-auto-handoff button.ah-auto:hover:not(:disabled) { background:var(--ah-fill); filter:brightness(1.1); transform:translateY(-1.5px) scale(1.035); }
       .dsh-auto-handoff button.ah-auto:active:not(:disabled) { transform:translateY(1px) scale(.9,.84); transition-duration:.075s; }
       .dsh-auto-handoff button.ah-auto:disabled { opacity:1; cursor:progress; }
@@ -635,11 +642,9 @@ window.__ModuleLoader__.load({
         0% { inset:0; opacity:.95; box-shadow:0 0 0 2px var(--ah-glow); }
         100% { inset:-9px; border-radius:14px; opacity:0; box-shadow:0 0 12px 1px var(--ah-glow); }
       }
-      @media (prefers-reduced-motion: reduce) {
-        .dsh-auto-handoff button.ah-auto:hover:not(:disabled) { transform:none; }
-        .dsh-auto-handoff button.ah-auto:active:not(:disabled) { transform:scale(.96); }
-        .dsh-auto-handoff button.ah-auto.ah-ack { animation-name:mon-soft-press; }
-      }
+      :root[data-mon-reduced-motion] .dsh-auto-handoff button.ah-auto:hover:not(:disabled) { transform:none; }
+      :root[data-mon-reduced-motion] .dsh-auto-handoff button.ah-auto:active:not(:disabled) { transform:scale(.96); }
+      :root[data-mon-reduced-motion] .dsh-auto-handoff button.ah-auto.ah-ack { animation-name:mon-soft-press; }
       @keyframes mon-soft-press {
         0% { transform:scale(.94); } 34% { transform:scale(1.035); }
         64% { transform:scale(.994); } 100% { transform:scale(1); }
@@ -659,13 +664,14 @@ window.__ModuleLoader__.load({
     `;
 
     // 显示偏好仅在本地生效，不读写会话或自动交接状态。浏览器禁用存储时仍可在本页切换。
-    function glowPreference(key) {
+    function displayPreference(key, initial = true) {
       const listeners = new Set();
+      const decode = raw => raw === '1' ? true : raw === '0' ? false : initial;
       let value, memoryOnly = false;
       function getSnapshot() {
         if (value == null || (!listeners.size && !memoryOnly)) {
-          try { value = window.localStorage.getItem(key) !== '0'; }
-          catch { value = true; }
+          try { value = decode(window.localStorage.getItem(key)); }
+          catch { value = initial; }
         }
         return value;
       }
@@ -678,7 +684,7 @@ window.__ModuleLoader__.load({
         if (event.key !== key && event.key !== null) return;
         if (event.storageArea && event.storageArea !== window.localStorage) return;
         memoryOnly = false;
-        publish(event.newValue !== '0');
+        publish(decode(event.newValue));
       }
       function subscribe(listener) {
         if (!listeners.size) {
@@ -699,14 +705,29 @@ window.__ModuleLoader__.load({
       }
       return { getSnapshot, subscribe, change, close() { window.removeEventListener('storage', sync); listeners.clear(); } };
     }
+    const motion = displayPreference('mon.reducedMotion', false);
+    function mountMotion() {
+      const root = document.documentElement;
+      const sync = () => root?.toggleAttribute('data-mon-reduced-motion', motion.getSnapshot());
+      motion.subscribe(sync);
+      sync();
+      return () => { motion.close(); root?.removeAttribute('data-mon-reduced-motion'); };
+    }
     const glowStores = {
-      handoff: glowPreference('@local/dsh-auto-handoff:show-glow'),
-      resume: glowPreference('@local/dsh-auto-handoff:resume-glow'),
-      sidebar: glowPreference('@local/dsh-auto-handoff:sidebar-green'),
+      handoff: displayPreference('@local/dsh-auto-handoff:show-glow'),
+      resume: displayPreference('@local/dsh-auto-handoff:resume-glow'),
+      sidebar: displayPreference('@local/dsh-auto-handoff:sidebar-green'),
     };
     const subscribeGlow = glowStores.handoff.subscribe;
-    function useGlow(store) {
+    function useDisplayPreference(store) {
       return React.useSyncExternalStore?.(store.subscribe, store.getSnapshot) ?? store.getSnapshot();
+    }
+    function MotionSettings() {
+      const title = '减少动态';
+      return h('label', null, h('span', null, title, h('small', null,
+        '默认关闭，不跟随 Windows。开启后缩短会话列表滚动动画，放慢流光和波浪，减弱按钮动效。')),
+        h('input', { type: 'checkbox', role: 'switch', className: 'mon-toggle', 'aria-label': title,
+          checked: useDisplayPreference(motion), onChange: motion.change }));
     }
     function GlowSettings({ minimum = defaultSteps, target }) {
       const preference = glowStores[target];
@@ -719,17 +740,16 @@ window.__ModuleLoader__.load({
         : `仅控制当前窗口的自动交接绿光。6.3 Astra 或 gemini-4-neon-high 累计 0–${minimum} 步时始终显示红光。`;
       return h('label', null, h('span', null, title, h('small', null, hint)),
         h('input', { type: 'checkbox', role: 'switch', className: `mon-toggle ${sidebar ? 'ah-sidebar-toggle' : 'ah-glow-toggle'}`,
-          'aria-label': title, checked: useGlow(preference), onChange: preference.change }));
+          'aria-label': title, checked: useDisplayPreference(preference), onChange: preference.change }));
     }
 
     // 所有循环动画共享文档时间原点。隐藏时不用绘制或跑定时器，重挂时首帧直接追上当前相位。
     let glowClock;
     function clock() {
       if (glowClock) return glowClock;
-      const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
       function changeRate() {
         const now = document.timeline.currentTime ?? performance.now();
-        const rate = motion.matches ? .5 : 1;
+        const rate = motion.getSnapshot() ? .5 : 1;
         // 变速前后累计走过的动画时间相同，已卸载的流星也不例外。
         glowClock.start = now - (now - glowClock.start) * glowClock.rate / rate;
         glowClock.rate = rate;
@@ -737,10 +757,8 @@ window.__ModuleLoader__.load({
         document.querySelectorAll('.dsh-auto-handoff[data-auto]').forEach(alignButtons);
         refreshReflections();
       }
-      const rate = motion.matches ? .5 : 1;
-      glowClock = { start: 0, rate, orbitStart: 0, orbitRate: rate,
-        dispose: () => motion.removeEventListener('change', changeRate) };
-      motion.addEventListener('change', changeRate);
+      const rate = motion.getSnapshot() ? .5 : 1;
+      glowClock = { start: 0, rate, orbitStart: 0, orbitRate: rate, dispose: motion.subscribe(changeRate) };
       return glowClock;
     }
     function disposeGlow() {
@@ -854,8 +872,8 @@ window.__ModuleLoader__.load({
       }
       function align() {
         const timeline = clock();
-        // 仅红框流星提速 25%（3.36 秒/圈）。所有尾片及玻璃上的倒影共用轨道时钟。
-        const rate = timeline.rate * (early ? 1.25 : 1);
+        // 绿框慢行 8.4 秒/圈，红框仍为 3.36 秒/圈；减少动态再减半。头尾和倒影共用同一相位。
+        const rate = timeline.rate * (early ? 1.25 : .5);
         if (timeline.orbitRate !== rate) {
           const now = document.timeline.currentTime ?? performance.now();
           timeline.orbitStart = now - (now - timeline.orbitStart) * timeline.orbitRate / rate;
@@ -867,14 +885,18 @@ window.__ModuleLoader__.load({
         }
       }
       align();
-      let visible = false, transition;
+      let visible = false, transition, fadeStart;
       function show(next) {
         if (visible === next) return;
         visible = next;
-        // 首次固定为透明；仅反向打断时才读取承载层的过渡值，避免同步计算整层样式。
-        const from = transition && transition.playState !== 'finished' ? Number(getComputedStyle(frame).opacity) : Number(frame.style.opacity);
+        // 动画的 progress 已包含缓动。反向时从当前透明度接上，不强制浏览器重算整窗样式。
+        const target = Number(frame.style.opacity);
+        const progress = transition?.effect.getComputedTiming().progress;
+        const from = progress == null ? target : fadeStart + (target - fadeStart) * progress;
         const to = next ? 1 : 0;
         transition?.cancel();
+        transition = undefined;
+        fadeStart = from;
         frame.style.opacity = String(to);
         const duration = next ? (clock().rate === .5 ? 180 : 600) : 200;
         if (from !== to) transition = frame.animate([{ opacity: from }, { opacity: to }], {
@@ -929,12 +951,17 @@ window.__ModuleLoader__.load({
         if (!glowFrame) return;
         // 同一轮的严格模式重挂或会话切换不重复触发渐显。
         queueMicrotask(() => { if (!glowClients.size) glowFrame?.show(false); });
-        glowRemoveTimer = setTimeout(() => {
-          if (!glowClients.size && glowFrame) {
-            glowFrame.remove();
-            glowFrame = undefined;
+        function releaseFrame() {
+          if (glowClients.size || !glowFrame) return;
+          const remaining = paintAfter + switchSettle - performance.now();
+          if (remaining > 0) {
+            glowRemoveTimer = setTimeout(releaseFrame, Math.ceil(remaining));
+            return;
           }
-        }, 240);
+          glowFrame.remove();
+          glowFrame = undefined;
+        }
+        glowRemoveTimer = setTimeout(releaseFrame, 240);
       };
     }
 
@@ -1115,15 +1142,20 @@ window.__ModuleLoader__.load({
     function mountReflections(root) {
       const forced = window.matchMedia('(forced-colors: active)');
       const maps = new Map();
-      let pending;
+      let pending, settleTimer;
       function schedule() {
-        if (pending == null && !document.hidden) pending = requestAnimationFrame(paint);
+        if (pending != null || settleTimer != null || document.hidden) return;
+        const wait = paintAfter - performance.now();
+        if (wait > 0) {
+          settleTimer = setTimeout(() => { settleTimer = undefined; schedule(); }, Math.ceil(wait));
+        } else pending = requestAnimationFrame(paint);
       }
       const resize = new ResizeObserver(schedule);
       resize.observe(root);
       function paint() {
         pending = undefined;
         if (!root.isConnected) return;
+        if (paintAfter > performance.now()) return schedule();
         const sources = [];
         if (!forced.matches) {
           for (const node of root.querySelectorAll(lightControls)) {
@@ -1206,6 +1238,7 @@ window.__ModuleLoader__.load({
         document.removeEventListener('visibilitychange', schedule);
         document.removeEventListener('scroll', onScroll, true);
         forced.removeEventListener('change', schedule);
+        clearTimeout(settleTimer);
         if (pending != null) cancelAnimationFrame(pending);
         for (const map of maps.values()) map.remove();
         maps.clear();
@@ -1215,7 +1248,7 @@ window.__ModuleLoader__.load({
       return entry.remove;
     }
 
-    const composerSheet = { href: 'mon-composer-1.5.7', precedence: 'mon-composer' };
+    const composerSheet = { href: 'mon-composer-1.5.8', precedence: 'mon-composer' };
     function ContinueButton({ sessionId, sessions, locked }) {
       const button = React.useRef(null);
       const [sending, setSending] = React.useState(false);
@@ -1247,9 +1280,15 @@ window.__ModuleLoader__.load({
       const [view, setView] = React.useState(null);
       const [group, bindGroup] = React.useState(null);
       React.useEffect(() => group && inConversation ? watchReflections(group) : undefined, [group, inConversation]);
-      React.useEffect(() => watchHandoff(sessionId, setView), [sessionId, watchHandoff]);
+      React.useEffect(() => {
+        if (!enterMain(sessionId)) return watchHandoff(sessionId, setView);
+        // 极短暂停留不建立轮询和投影订阅；离开后也不会挂载上一个会话的按钮。
+        let stop;
+        const timer = setTimeout(() => { stop = watchHandoff(sessionId, setView); }, switchSettle);
+        return () => { clearTimeout(timer); stop?.(); };
+      }, [sessionId, watchHandoff]);
       const auto = view?.controls.find(c => c.checked !== undefined);
-      const green = useGlow(view?.resume ? glowStores.resume : glowStores.handoff);
+      const green = useDisplayPreference(view?.resume ? glowStores.resume : glowStores.handoff);
       const early = view?.earlySteps === true;
       const showGlow = inConversation && (early || (green && view?.monitor && auto?.checked));
       React.useEffect(() => showGlow ? lightFrame(early) : undefined, [showGlow, early]);
@@ -2495,9 +2534,8 @@ window.__ModuleLoader__.load({
         const [sessionId] = sessionReferences(prompt);
         if (sessionId) body.sessionId = sessionId;
         if (source || sessionId) body.modelId = bot.modelId;
-        if (/动画|动效|动态|呼吸|流星|红框|绿框|流光|强制颜色|降低动|reduced.motion/i.test(prompt) && window.matchMedia) {
-          body.display = { reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
-            forcedColors: window.matchMedia('(forced-colors: active)').matches };
+        if (/动画|动效|动态|滚动|滚轮|呼吸|流星|红框|绿框|流光|强制颜色|降低动|reduced.motion/i.test(prompt)) {
+          body.display = { reducedMotion: motion.getSnapshot(), forcedColors: !!window.matchMedia?.('(forced-colors: active)').matches };
         }
         return body;
       }
@@ -2770,7 +2808,7 @@ window.__ModuleLoader__.load({
       .mb-diy-spin { width:16px; height:16px; border-radius:50%; border:2px solid #2489ff38; border-top-color:var(--blue); animation:mb-diy-turn .8s linear infinite; }
       @keyframes mb-diy-turn { to { transform:rotate(360deg); } }
       @keyframes mb-diy-in { from { opacity:0; transform:translateY(7px) scale(.976); } }
-      @media (prefers-reduced-motion:no-preference) { .mb-diy[open] { animation:mb-diy-in .2s cubic-bezier(.2,.76,.3,1); } }
+      :root:not([data-mon-reduced-motion]) .mb-diy[open] { animation:mb-diy-in .2s cubic-bezier(.2,.76,.3,1); }
       @media (max-width:420px) { .mb-diy-vision,.mb-diy-foot span:last-child:not(:only-child) { display:none; }
         .mb-app .mb-diy button.mb-diy-option { gap:8px; padding-inline:8px; } .mb-diy-top { gap:10px; margin-inline:16px; } }
       .mb-nav { margin-bottom:12px; }
@@ -2805,7 +2843,7 @@ window.__ModuleLoader__.load({
       .mb-activity time { display:inline-block; min-width:5em; margin-right:5px; font-variant-numeric:tabular-nums; }
       .mb-progress .mb-elapsed { margin-left:auto; flex:none; font-variant-numeric:tabular-nums; }
       .mb-pulse { width:7px; height:7px; flex:none; border-radius:50%; background:#13a581; box-shadow:0 0 0 3px var(--mb-tint); }
-      @media (prefers-reduced-motion:no-preference) { .mb-pulse { animation:mb-pulse 1.3s ease-in-out infinite; } }
+      :root:not([data-mon-reduced-motion]) .mb-pulse { animation:mb-pulse 1.3s ease-in-out infinite; }
       @keyframes mb-pulse { 50% { opacity:.5; transform:scale(.78); } }
       .mb-app .mb-history button { padding:4px 11px; font-size:13px; border-radius:10px; }
       .mb-menu [role=option] { display:flex; gap:8px; justify-content:space-between; align-items:center; border-radius:9px;
@@ -2900,13 +2938,13 @@ window.__ModuleLoader__.load({
         ['butler', 'Bot 管家', '关闭会停止管家和助手的问答、定时提醒与记忆整理。保留已有数据，错过的提醒不会补发。'],
       ]],
       ['本地会话历史', [
-        ['manualDelete', '侧栏手动删除', '点垃圾桶或「删除会话」，确认后永久删除会话及其子代理历史。运行中的会话不能删。'],
+        ['manualDelete', '侧栏手动删除', '主会话删除需确认。右键子代理点「删除子代理」即停止并删除该分支，不再询问。'],
         ['autoCleanup', '自动删除旧会话', '保留当前和前一个会话。只永久删除同链中已核验、步数和用户轮数均达标的更早主会话。未达标或统计不明会保留。与手动删除独立。'],
       ]],
       ['Lite 轻量功能', [
         ['hideProductContext', '精简产品提示', '从后续模型请求中省略可选的 DSH 产品介绍与界面说明。'],
         ['compactSearch', '压缩搜索结果', '精简返回给模型的冗长搜索结果，减少上下文占用。'],
-        ['localTools', '启用本机工具', '向本机 PowerShell 提供已安装的受支持 Scoop 工具，不下载或安装软件。'],
+        ['localTools', '启用本机工具', 'Windows x64 版已内置 fd、fzf、rg、jq、bat、7-Zip 和 GitHub CLI，无需安装 Scoop。在本机 pwsh 运行 & $env:DSH_LITE help 查看用法。'],
         ['suppressBackgroundJobCompletion', '关闭后台任务成功通知', '不显示后台任务成功完成的桌面通知，不影响失败通知或任务本身。'],
         ['suppressBackgroundJobFailure', '关闭后台任务失败通知', '不显示后台任务失败的桌面通知。请自行查看任务结果。'],
       ]],
@@ -3072,6 +3110,14 @@ window.__ModuleLoader__.load({
       .mon-modules :focus-visible { outline:2px solid var(--dsw-alias-brand-primary,currentColor); outline-offset:3px; }
       @media (forced-colors:active) { .mon-modules .mon-toggle { appearance:auto; } .mon-modules .mon-toggle::before { content:none; } }
     `;
+    // 桌面支持仅刷新界面。旧后台还会返回 Neon，不能把它当作可选的续接摘要模型。
+    function excludedSummaryName(name) {
+      if (typeof name !== 'string') return false;
+      if (/(?:^|\D)6\.3(?!\d)/.test(name) && /astra/i.test(name)) return true;
+      const text = name.normalize('NFKC');
+      const neonWord = /(?:^|[^a-z])neon(?:high|medium|mid|low)?(?![a-z])/i;
+      return neonWord.test(text) || neonWord.test(text.replace(/[a-z](?=[A-Z])|[A-Z](?=[A-Z][a-z])/g, '$& '));
+    }
     function AutomationSettings({ state, modules, waiting, children }) {
       const saved = state.automation;
       const [draft, setDraft] = React.useState(null);
@@ -3091,7 +3137,7 @@ window.__ModuleLoader__.load({
           .then(async response => {
             const result = await response.json();
             if (!response.ok || !Array.isArray(result.choices)) throw new Error(result.error || '模型目录读取失败');
-            if (!controller.signal.aborted) setChoices(result.choices);
+            if (!controller.signal.aborted) setChoices(result.choices.filter(row => !excludedSummaryName(row.model) && !excludedSummaryName(row.name)));
           }).catch(e => { if (!controller.signal.aborted) setError(e.message); });
         return () => controller.abort();
       }, [resume, reload]);
@@ -3123,7 +3169,7 @@ window.__ModuleLoader__.load({
           h('label', { className: 'mon-model' }, '压缩模型',
             h('select', { 'aria-label': '压缩模型', disabled: waiting || !choices?.length, value: selected ? key(value) : '',
               onChange: e => { const [provider, model] = JSON.parse(e.currentTarget.value); edit({ provider, model }); } },
-              !selected && h('option', { value: '', disabled: true }, !choices ? '读取模型目录…' : value.model ? `不可用：${value.provider} / ${value.model}` : '请选择压缩模型'),
+              !selected && h('option', { value: '', disabled: true }, !choices ? '读取模型目录…' : value.model ? '原压缩模型不可用，请重新选择' : '请选择压缩模型'),
               ...(choices ?? []).map(item => h('option', { key: key(item), value: key(item) }, `${item.name} · ${item.provider} / ${item.model}`)))),
           h('small', null, '可见对话和工具记录将发给所选模型生成摘要，续接后仍由 6.3 Astra 工作。'),
           h('div', { className: 'mon-resume-limits' }, number('tokenLimit', '续接上下文（tokens）'), h('span', null, '或'), number('stepLimit', '续接步数')),
@@ -3132,7 +3178,7 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', disabled: waiting, onClick: () => edit(state.automationDefaults) }, '恢复默认阈值'),
             h('button', { type: 'button', disabled: waiting, onClick: () => setReload(n => n + 1) }, '刷新模型')),
           (!state.resumeAvailable || error || !valid || choices?.length === 0) && h('p', { role: 'alert' },
-            !state.resumeAvailable ? '当前宿主没有可用的续接服务。' : error || (!valid ? '两个阈值均须为正整数。' : '没有可用的非 Astra 文本模型。')),
+            !state.resumeAvailable ? '当前宿主没有可用的续接服务。' : error || (!valid ? '两个阈值均须为正整数。' : '没有可用的压缩模型。请选择 6.3 Astra 和 Neon 以外的文本模型。')),
           last && h('p', { role: last.phase === 'error' ? 'alert' : 'status' }, `最近一次 · ${new Date(last.time).toLocaleString()} · ${last.tokens.toLocaleString()} tokens / 本段 ${last.steps} 步${last.totalSteps == null ? '' : ` / 累计 ${last.turns} 轮 ${last.totalSteps} 步`} · ${outcome[last.phase]}`, last.error && `：${last.error}`)),
         value.mode !== 'off' && h(GlowSettings, { target: value.mode, minimum: state.minimumSteps }),
         h('div', { className: 'mon-mode-actions' },
@@ -3301,7 +3347,7 @@ window.__ModuleLoader__.load({
         info('startup'),
         promptEditor(),
         h('strong', null, '功能开关'),
-        h('p', null, '开关自动保存；自动模式与数值需点击保存。设置对当前 DSH 服务的所有窗口生效，绿框只影响本机显示。'),
+        h('p', null, '开关自动保存；自动模式与数值需点击保存。绿框和「减少动态」只影响本机显示，其他设置对当前 DSH 服务的所有窗口生效。'),
         ...groups.map(([label, rows]) => {
           const shared = label === '会话与子代理';
           return h('div', { key: label },
@@ -3315,7 +3361,8 @@ window.__ModuleLoader__.load({
               h('p', null, '鼠标悬停在红绿交替的行上，或用键盘聚焦该行，可查看谁没达标、各自还差几步或几轮。同名子代理用短 ID 区分。'),
               h('p', null, `达标按累计步数和轮数核验。自动续接时，括号内和常规边框看本段步数；其他模式下，常规边框看累计步数。0–${minimum} 步显示红框，第 ${minimum + 1} 步起按偏好显示绿框。`),
               h('p', null, '修改后会重新检查已有会话，蜂群核验和自动删除旧会话使用新标准。自定义和留空的提示词保留，自动交接条件不变。')),
-            ...rows.map(row), shared && h(GlowSettings, { minimum, target: 'sidebar' }), label === 'Lite 轻量功能' && info('lite'));
+            ...rows.map(row), shared && h(GlowSettings, { minimum, target: 'sidebar' }), shared && h(MotionSettings),
+            label === 'Lite 轻量功能' && info('lite'));
         }));
     }
 
@@ -3458,10 +3505,9 @@ window.__ModuleLoader__.load({
         try { if (menus?.active?.getSnapshot?.()) menus.close?.(); } catch { /* 已卸载 */ }
         dismiss = localSessionMenu(row, session, point, ctx, modules, store, deletion, () => { dismiss = undefined; });
       }
-      const host = typeof window.addEventListener === 'function' ? window : document;
-      host.addEventListener('contextmenu', openRowMenu, true);
+      const stop = installChildMenus(ctx, modules, openRowMenu);
       return () => {
-        host.removeEventListener('contextmenu', openRowMenu, true);
+        stop();
         dismiss?.();
         const menus = nativeMenus();
         try { if (menus?.opener?.getSnapshot?.() === opener) menus.close?.(); } catch { /* 服务先行卸载 */ }
@@ -3488,24 +3534,66 @@ window.__ModuleLoader__.load({
     // 旧壳「…」绑定的是另一套行内菜单，保留给用户直接点，不模拟点按任何行控件。
     function localSessionMenu(row, session, point, ctx, modules, store, deletion, onClose) {
       const { sessionId, displayTitle, blank } = session;
-      const list = ctx.sessions.list, previous = document.activeElement;
+      const list = ctx.sessions.list;
       const canAsk = !blank && modules.enabled('butler'), canDelete = modules.enabled('manualDelete');
+      function current() {
+        const next = sessionRowTarget(row, list);
+        return next?.sessionId === sessionId && next.blank === blank && next.displayTitle === displayTitle;
+      }
+      const title = displayTitle || (blank ? '新会话' : sessionId);
+      return popupMenu(row, point, title, '会话操作：' + (displayTitle || sessionId), current, onClose, ({ add, close, notice, position, signal }) => {
+        if (typeof ctx.uiWorkspace.openSession === 'function' && !row.hasAttribute('aria-description')) {
+          add('打开会话', async () => {
+            try { await ctx.uiWorkspace.openSession(sessionId); close(); }
+            catch { notice.textContent = '未能打开会话，请刷新列表后重试。'; position(); }
+          });
+        }
+        add('复制会话 ID', async () => {
+          try { await navigator.clipboard.writeText(sessionId); close(true); }
+          catch { notice.textContent = '请手动复制：' + sessionId; position(); }
+        });
+        let offSaving;
+        if (canAsk) {
+          const ask = add('询问管家', () => {
+            close(true);
+            if (modules.enabled('butler') && !store.getSnapshot().saving) void store.openSource(sessionId, displayTitle);
+          });
+          const update = () => { ask.disabled = !!store.getSnapshot().saving; };
+          update(); offSaving = store.subscribe(update);
+        }
+        if (canDelete) add('删除会话', () => {
+          close(true);
+          if (modules.enabled('manualDelete')) void deletion.open(sessionId, displayTitle);
+        }).className = 'mon-delete';
+        const checkRow = () => { if (!current()) close(); };
+        const offList = list.subscribe?.(checkRow);
+        if (typeof MutationObserver === 'function') {
+          const observer = new MutationObserver(checkRow);
+          observer.observe(row, { attributes: true, attributeFilter: ['data-row-key', 'data-session-id'] });
+          if (row.parentElement) observer.observe(row.parentElement, { childList: true });
+          signal.addEventListener('abort', () => observer.disconnect(), { once: true });
+        }
+        const offModules = modules.subscribe(() => {
+          if ((!blank && modules.enabled('butler') !== canAsk) || modules.enabled('manualDelete') !== canDelete) close();
+        });
+        return () => { offList?.(); offModules(); offSaving?.(); };
+      });
+    }
+
+    function popupMenu(row, point, title, label, current, onClose, setup) {
+      const previous = document.activeElement;
       const node = botElement('div', 'dsh-ah-session-menu');
       const notice = botElement('small', '');
       const controller = new AbortController(), { signal } = controller;
       const capture = { capture: true, signal };
       node.setAttribute('role', 'menu');
-      node.setAttribute('aria-label', `会话操作：${displayTitle || sessionId}`);
+      node.setAttribute('aria-label', label);
       notice.setAttribute('role', 'status');
-      node.append(botElement('style', '', sessionMenuStyle), botElement('strong', '', displayTitle || (blank ? '新会话' : sessionId)));
-      function current() {
-        const next = sessionRowTarget(row, list);
-        return next?.sessionId === sessionId && next.blank === blank && next.displayTitle === displayTitle;
-      }
+      node.append(botElement('style', '', sessionMenuStyle), botElement('strong', '', title));
       function close(restore = false) {
         if (signal.aborted) return;
         controller.abort();
-        offList?.(); offModules(); offSaving?.();
+        cleanup?.();
         node.remove();
         onClose();
         if (restore) {
@@ -3529,43 +3617,15 @@ window.__ModuleLoader__.load({
         node.append(button);
         return button;
       }
-      if (typeof ctx.uiWorkspace.openSession === 'function' && !row.hasAttribute('aria-description')) {
-        add('打开会话', async () => {
-          try { await ctx.uiWorkspace.openSession(sessionId); close(); }
-          catch { notice.textContent = '未能打开会话，请刷新列表后重试。'; position(); }
-        });
-      }
-      add('复制会话 ID', async () => {
-        try { await navigator.clipboard.writeText(sessionId); close(true); }
-        catch { notice.textContent = '请手动复制：' + sessionId; position(); }
-      });
-      let offSaving;
-      if (canAsk) {
-        const ask = add('询问管家', () => {
-          close(true);
-          if (modules.enabled('butler') && !store.getSnapshot().saving) void store.openSource(sessionId, displayTitle);
-        });
-        const update = () => { ask.disabled = !!store.getSnapshot().saving; };
-        update(); offSaving = store.subscribe(update);
-      }
-      if (canDelete) add('删除会话', () => {
-        close(true);
-        if (modules.enabled('manualDelete')) void deletion.open(sessionId, displayTitle);
-      }).className = 'mon-delete';
+      const cleanup = setup({ add, close, notice, position, signal });
       node.append(notice);
-      const checkRow = () => { if (!current()) close(); };
-      const offList = list.subscribe?.(checkRow);
-      if (typeof MutationObserver === 'function') {
-        const observer = new MutationObserver(checkRow);
-        observer.observe(row, { attributes: true, attributeFilter: ['data-row-key', 'data-session-id'] });
-        if (row.parentElement) observer.observe(row.parentElement, { childList: true });
-        signal.addEventListener('abort', () => observer.disconnect(), { once: true });
-      }
-      const offModules = modules.subscribe(() => {
-        if ((!blank && modules.enabled('butler') !== canAsk) || modules.enabled('manualDelete') !== canDelete) close();
-      });
       const outside = event => { if (!event.composedPath().includes(node)) close(); };
-      for (const type of ['pointerdown', 'click', 'focusin', 'scroll']) document.addEventListener(type, outside, capture);
+      for (const type of ['pointerdown', 'click', 'focusin']) document.addEventListener(type, outside, capture);
+      const anchor = row.getBoundingClientRect();
+      document.addEventListener('scroll', event => {
+        const next = row.getBoundingClientRect();
+        if (anchor.top !== next.top || anchor.left !== next.left) outside(event);
+      }, capture);
       for (const type of ['resize', 'blur', 'pagehide']) window.addEventListener(type, () => close(), { signal });
       window.addEventListener('keydown', event => {
         if (event.key === 'Tab') return close(true);
@@ -3586,6 +3646,149 @@ window.__ModuleLoader__.load({
       position();
       node.querySelector('button:enabled').focus({ preventScroll: true });
       return close;
+    }
+
+    // 宿主把普通的 removed 当作子代理休眠；只有删除接口确认的 ID 才能清出持久目录。
+    function clearDeletedChildren(sessions, removed) {
+      const { manager, list } = sessions;
+      const keep = row => !removed.has(row.id);
+      for (const store of manager?.projectionStores?.values() ?? []) {
+        const key = 'subagentCatalog', row = store.rows?.get(key);
+        if (!row?.value?.some(item => removed.has(item.id))) continue;
+        // 相同水位的 apply 会被忽略；沿用原来的缓存类型和 seq，不抢占下一次宿主更新。
+        store.rows.set(key, { ...row, value: row.value.filter(keep) });
+        store.changed(key);
+      }
+      for (const id of removed) {
+        manager?.addresses?.delete(id);
+        manager?.recordMutation?.({ kind: 'remove', sessionId: id });
+        sessions.handleSessionRemoved?.(id);
+      }
+      if (!list?.set) return;
+      const state = list.getSnapshot(), byId = { ...state.byId }, projectionsBySession = { ...state.projectionsBySession };
+      for (const id of removed) { delete byId[id]; delete projectionsBySession[id]; }
+      for (const [id, snap] of Object.entries(projectionsBySession)) {
+        const rows = snap.values?.subagentCatalog;
+        if (!rows?.some(item => removed.has(item.id))) continue;
+        const values = { ...snap.values, subagentCatalog: rows.filter(keep) };
+        projectionsBySession[id] = { ...snap, values };
+        if (byId[id]?.projectionValues) byId[id] = { ...byId[id], projectionValues: values };
+      }
+      list.set({ ...state, byId, projectionsBySession, ...(state.ids && { ids: state.ids.filter(id => !removed.has(id)) }) });
+    }
+
+    function childRowId(row, list) {
+      if (!row || row.closest('[inert],[aria-hidden=true]')) return;
+      if (row.hasAttribute('data-activity-row')) {
+        const id = row.dataset.activityRow;
+        if (row.closest('[data-session-panel-activities="subagents"]') && list?.getSnapshot()?.byId?.[id]?.origin === 'subagent') return id;
+        return;
+      }
+      const marker = row.querySelector('template[data-mon-child]');
+      if (marker?.closest('[role=treeitem]') === row) return marker.dataset.monChild;
+      const key = row.dataset.rowKey;
+      const id = key?.startsWith('session:') ? key.slice(8) : row.dataset.sessionId;
+      if (id && list?.getSnapshot()?.byId?.[id]?.origin === 'subagent') return id;
+    }
+
+    function leaveDeletedViews(ctx, removed) {
+      const sessions = ctx.sessions, rows = sessions.list?.getSnapshot()?.byId ?? {};
+      const workspace = ctx.get?.('uiWorkspace') ?? ctx.uiWorkspace;
+      const current = workspace?.mainReference?.sessionId ?? workspace?.selection?.getSnapshot()?.sessionId
+        ?? [...removed].find(id => rows[id]?.retainedBy?.mainView);
+      if (current && removed.has(current)) {
+        let parent = current;
+        while (removed.has(parent)) parent = rows[parent]?.parentId ?? sessions.subagentAddress?.(parent)?.parentSessionId;
+        if (parent) void workspace?.openSession?.(sessions.subagentAddress?.(parent) ?? parent);
+        else workspace?.clearMain?.();
+      }
+      const side = ctx.get?.('sidebarRight');
+      for (const owner of side?.adopted?.keys() ?? []) {
+        for (const tab of side.tabsIn(owner)) {
+          if (tab.kind !== 'subagentchat') continue;
+          const child = /^dsh-resource:\/\/subagentchat\/session\/([^?]+)/.exec(tab.contentId)?.[1];
+          if (child && removed.has(decodeURIComponent(child))) side.closeIn(owner, tab.id);
+        }
+      }
+    }
+
+    function installChildMenus(ctx, modules, otherMenu) {
+      const list = ctx.sessions?.list, pending = new Map();
+      const enabled = () => !modules.enabled || modules.enabled('manualDelete');
+      let dismiss, alert, timer, channel;
+      function clearAlert() { clearTimeout(timer); alert?.remove(); alert = undefined; }
+      function receive(ids) {
+        if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string' || !id)) return;
+        const removed = new Set(ids);
+        leaveDeletedViews(ctx, removed);
+        clearDeletedChildren(ctx.sessions, removed);
+      }
+      if (typeof window.BroadcastChannel === 'function') {
+        channel = new window.BroadcastChannel('@local/dsh-auto-handoff:deleted-children');
+        channel.onmessage = event => receive(event.data);
+      }
+      async function remove(sessionId, title) {
+        if (pending.has(sessionId)) return;
+        clearAlert();
+        const controller = new AbortController();
+        pending.set(sessionId, controller);
+        try {
+          const response = await fetch('api/auto-handoff-delete', {
+            method: 'POST', mode: 'same-origin', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+            body: JSON.stringify({ action: 'deleteSubagent', sessionId }),
+          });
+          const data = await response.json().catch(() => null);
+          if (controller.signal.aborted) return;
+          if (!response.ok || !data?.ok || !Array.isArray(data.removed) || !data.removed.includes(sessionId)) {
+            throw new Error(data?.error || '未收到有效删除结果，请刷新列表核对。');
+          }
+          receive(data.removed);
+          channel?.postMessage(data.removed);
+        } catch (error) {
+          if (controller.signal.aborted) return;
+          clearAlert();
+          alert = botElement('div', 'mon-child-delete-error', `${title}：${error.message || error}`);
+          alert.setAttribute('role', 'alert');
+          alert.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:2147483647;max-width:min(480px,90vw);padding:10px 16px;border-radius:10px;background:var(--dsw-alias-bg-base,Canvas);color:var(--dsw-alias-state-error-primary,#d03046);box-shadow:0 3px 15px #0003;overflow-wrap:anywhere;pointer-events:none';
+          document.body.append(alert);
+          timer = setTimeout(clearAlert, 5000);
+        } finally { pending.delete(sessionId); }
+      }
+      function open(event) {
+        const target = event.target;
+        if (!target?.closest || target.closest('input,textarea,select,[contenteditable]:not([contenteditable=false]),[role=textbox],.dsh-ah-session-menu')) return;
+        const row = target.closest('[data-activity-row],[role=treeitem]');
+        const id = childRowId(row, list);
+        dismiss?.();
+        if (!id) return otherMenu?.(event);
+        if (!enabled()) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        if (pending.has(id)) return;
+        const summary = list?.getSnapshot()?.byId?.[id];
+        const title = summary?.displayTitle || summary?.title || row.getAttribute('aria-label') || id;
+        let point = { x: event.clientX, y: event.clientY };
+        if (event.button !== 2 && !point.x && !point.y) {
+          const rect = row.getBoundingClientRect();
+          point = { x: rect.left, y: rect.bottom };
+        }
+        // 原生目录可在鼠标移出时自动收起；菜单保留右键时的 ID，绝不按标题重新找行。
+        const current = () => enabled() && (!row.isConnected || childRowId(row, list) === id);
+        dismiss = popupMenu(row, point, title, '子代理操作：' + title, current, () => { dismiss = undefined; }, ({ add, close }) => {
+          const item = add('删除子代理', () => { close(); void remove(id, title); });
+          item.className = 'mon-delete';
+          item.title = '停止并删除此子代理及其后代';
+          return modules.subscribe(() => { if (!enabled()) close(); });
+        });
+      }
+      const host = typeof window.addEventListener === 'function' ? window : document;
+      host.addEventListener('contextmenu', open, true);
+      return () => {
+        host.removeEventListener('contextmenu', open, true);
+        dismiss?.(); clearAlert(); channel?.close();
+        for (const controller of pending.values()) controller.abort();
+        pending.clear();
+      };
     }
 
     // 菜单项会随菜单关闭而卸载。确认目标和错误提示由 shell.overlay 持有，互不覆盖。
@@ -3648,6 +3851,21 @@ window.__ModuleLoader__.load({
 
     // 原生标题栏 deriveAncestry 只沿 byId[id].parentId 走；projectList 遇到已有
     // 摘要时不会用新目录覆盖 parentId。发布前只校正已确认移植的那条直系边。
+    // 切换主视图会先留用新会话、再释放旧会话。两次发布常只换 byId，投影字典不变。
+    const directoryIndexes = new WeakMap();
+    function directories(projections) {
+      const index = { catalogs: [], transfers: [] };
+      if (!projections) return index;
+      const saved = directoryIndexes.get(projections);
+      if (saved) return saved;
+      for (const id in projections) {
+        const values = projections[id].values;
+        if (values?.subagentCatalog?.length) index.catalogs.push(id);
+        if (values?.monTransferredChildren?.length) index.transfers.push(id);
+      }
+      directoryIndexes.set(projections, index);
+      return index;
+    }
     function installTransferredParents(sessions) {
       const { list, manager } = sessions ?? {};
       if (!list?.set || !list.getSnapshot) return () => {};
@@ -3658,10 +3876,11 @@ window.__ModuleLoader__.load({
 
       function project(state) {
         const { byId, projectionsBySession: projections } = state;
+        const { transfers } = directories(projections);
+        if (!transfers.length) { moved.clear(); return state; }
         const links = new Map();
-        for (const parentId in projections) {
+        for (const parentId of transfers) {
           const values = projections[parentId].values;
-          if (!values?.monTransferredChildren) continue;
           for (const { id, createdAt, parents } of values.monTransferredChildren) {
             const row = byId[id];
             if (row?.origin !== 'subagent' || (row.parentId !== parentId && !parents.includes(row.parentId))) continue;
@@ -3757,7 +3976,7 @@ window.__ModuleLoader__.load({
       function subscribeSegments(read) { readers.add(read); return () => readers.delete(read); }
       let unsubscribe, scheduled = false, closed = false;
       const checks = new Map();
-      let checkTimer, checking;
+      let checkTimer, checking, dirty = false;
       const readTurns = () => modules.getSnapshot().minimumTurns ?? 1;
       let turns = readTurns(), minimum = modules.getSnapshot().minimumSteps, segmented = usesSegments(modules);
       const stopRule = modules.subscribe(() => {
@@ -3782,13 +4001,15 @@ window.__ModuleLoader__.load({
         for (const notify of record.views) notify(shortfall ? 'shortfall' : record.value);
       }
       function queueChecks() {
-        if (closed || checking || checkTimer != null || !checks.size || document.hidden) return;
+        if (closed || checking || checkTimer != null || (!dirty && !checks.size) || document.hidden) return;
         // 合并滚动、投影加载及同轮结算通知。仅在有变更时发起，不做周期轮询。
         checkTimer = setTimeout(readChecks, 100);
       }
       async function readChecks() {
         checkTimer = undefined;
-        if (closed || document.hidden || !checks.size) return;
+        if (closed || document.hidden) return;
+        if (dirty) inspect(list.getSnapshot());
+        if (!checks.size) return;
         const batch = [...checks].slice(0, 10), ids = batch.map(([id]) => id);
         for (const id of ids) checks.delete(id);
         const controller = checking = new AbortController();
@@ -3808,6 +4029,7 @@ window.__ModuleLoader__.load({
         finally { clearTimeout(timeout); }
         if (checking !== controller || closed) return;
         checking = undefined;
+        if (dirty) inspect(list.getSnapshot());
         for (const [id, version] of batch) {
           const record = rows.get(id);
           // 同一 ID 在途变更时已排入下一批；行卸载、复用后也不接收旧结果。
@@ -3826,11 +4048,13 @@ window.__ModuleLoader__.load({
         alertRow(record, false);
       }
       function inspect(snapshot) {
+        dirty = false;
         const versions = new Map(), byId = snapshot?.byId;
         // 宿主每次重建行摘要，但只在投影变化时更换 values。子代理也会通过列表单独更新。
         function stamp(item) {
           const p = snapshot.projectionsBySession?.[item.id];
-          return [item.id, item.running, item.updatedAt, item.seq, item.retainedBy?.mainView, p?.values ?? item.projectionValues];
+          // 切换焦点只改变 mainView，不改变自身步数、轮数或完成状态。
+          return [item.id, item.running, item.updatedAt, item.seq, p?.values ?? item.projectionValues];
         }
         for (const [id, record] of rows) {
           if (!record.views.size) continue;
@@ -3849,7 +4073,6 @@ window.__ModuleLoader__.load({
           record.version = version;
           checks.set(id, version);
         }
-        queueChecks();
       }
       function schedule() {
         if (closed || scheduled) return;
@@ -3925,12 +4148,16 @@ window.__ModuleLoader__.load({
         waiting.clear();
         for (const [id, record] of rows) {
           const next = check(snapshot, id, record);
+          if (record.views.size) {
+            if (next || record.ownSteps === null) dirty = true;
+            else forget(id, record);
+          }
           if (record.value === next) continue;
           record.value = next;
           for (const notify of record.listeners) notify(next);
           if (!record.shortfall) for (const notify of record.views) notify(next);
         }
-        inspect(snapshot);
+        queueChecks();
         pump();
       }
       function retry() {
@@ -3987,6 +4214,8 @@ window.__ModuleLoader__.load({
 
     // 不占用宿主的 ::before/::after（拖放提示），不重写选中底色、焦点轮廓或左右缩进。
     const rowStyle = `
+      [data-session-panel-activities="subagents"] ul:has(> li[data-activity-item]) { reading-flow:flex-visual; }
+      [data-session-panel-activities="subagents"] li[data-activity-item]:has([data-activity-status=done][data-mon-qualified]) { order:1; }
       :where([role=treeitem], [data-row-key], [data-session-id]):where(:has(> .mon-row-light)) { position:relative; }
       .mon-row-light, .mon-row-light * { pointer-events:none !important; user-select:none; }
       .mon-row-light { --mon-line:#cb5360; --mon-lit:#df737d; --mon-hot:#efa9b1; --mon-base:20%;
@@ -4050,11 +4279,9 @@ window.__ModuleLoader__.load({
         100% { transform:translate(9px,1px) rotate(-360deg); }
       }
       @keyframes mon-row-pulse { 0%,100% { opacity:1; } 50% { opacity:0; } }
-      @media (prefers-reduced-motion:reduce) {
-        .mon-row-light { --mon-base:28%; }
-        .mon-row-track::before { animation-duration:7.6s; }
-        .mon-row-bits::before { animation-duration:3.1s; }
-      }
+      :root[data-mon-reduced-motion] .mon-row-light { --mon-base:28%; }
+      :root[data-mon-reduced-motion] .mon-row-track::before { animation-duration:7.6s; }
+      :root[data-mon-reduced-motion] .mon-row-bits::before { animation-duration:3.1s; }
       @media (forced-colors:active) {
         .mon-row-flare, .mon-row-light[data-tone=red] > .mon-row-bits { display:none; }
         .mon-row-light { border:2px solid Highlight; }
@@ -4295,11 +4522,112 @@ window.__ModuleLoader__.load({
       return h('template', { 'data-mon-hover': sessionId });
     }
 
-    function mountRowLights(signals, hover) {
+    // 原生滚轮会直接写 scrollTop，单加 scroll-behavior 对它无效。只在列表上接收滚轮，
+    // 用真实滚动位置驱动可见行、悬停卡及搜索分页，不移动行的 transform。
+    function bindListScroll(root) {
+      const area = root.matches('[data-sidebar-list-area]');
+      let outer; // 侧栏折叠时宿主会保留列表节点，只移除外层滚动标记。
+      const list = root.matches('[data-session-panel-activities]') ? root.closest('[data-session-panel]') || root : root;
+      const limit = node => Math.max(0, node.scrollHeight - node.clientHeight);
+      const position = () => list.scrollTop + (outer ? outer.scrollTop : 0);
+      const maximum = () => limit(list) + (outer ? limit(outer) : 0);
+      let frame, move;
+      function stop() {
+        if (frame != null) cancelAnimationFrame(frame);
+        frame = move = undefined;
+      }
+      function tick(now) {
+        frame = undefined;
+        const top = position();
+        // 拖动滚动条、键盘定位、宿主切换会话等外部滚动优先。
+        if (!root.isConnected || Math.abs(top - move.expected) > 1) return stop();
+        const duration = motion.getSnapshot() ? 120 : 210;
+        move.progress += Math.min(40, Math.max(0, now - move.last)) / duration;
+        move.last = now;
+        const t = Math.min(1, move.progress);
+        const next = move.to - (move.to - move.from) * (1 - t) ** 2;
+        const delta = next - top;
+        // 新壳下滚先收起导航再走列表，上滚先回到列表顶端再展开导航。
+        // 外层未到底时宿主会把内层 overflow-y 设为 hidden，此时仍可分配剩余距离。
+        const nav = !outer ? 0 : delta > 0 ? Math.min(delta, Math.max(0, limit(outer) - outer.scrollTop))
+          : Math.min(0, list.scrollTop + delta);
+        if (nav) outer.scrollBy({ top: nav, behavior: 'instant' });
+        if (delta !== nav) list.scrollBy({ top: delta - nav, behavior: 'instant' });
+        move.expected = next;
+        if (t < 1) frame = requestAnimationFrame(tick);
+        else move = undefined;
+      }
+      function wheel(event) {
+        const { deltaMode, deltaX, deltaY, target } = event;
+        if (event.defaultPrevented || !event.cancelable || !deltaY || Math.abs(deltaX) > Math.abs(deltaY) ||
+            event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+        const nested = target.closest('input,textarea,select,[contenteditable=true],[role=textbox],[role=menu],[data-context-menu]');
+        if (nested && root.contains(nested)) return;
+        for (let n = target; n && n !== root; n = n.parentElement) {
+          if (n.clientHeight && n.scrollHeight > n.clientHeight && /^(auto|scroll)$/.test(getComputedStyle(n).overflowY)) return;
+        }
+        if (area) outer = root.closest('[data-sidebar-scrollport]');
+        const page = outer || list;
+        const dy = deltaY * (deltaMode === 1 ? 16 : deltaMode === 2 ? page.clientHeight : 1);
+        const top = position(), max = maximum();
+        // 同向将新距离加到尚未抵达的终点；反向立即从眼前的位置出发，不先补完旧方向。
+        const continuing = move && Math.abs(top - move.expected) <= 1 && Math.sign(dy) === Math.sign(move.to - move.from);
+        const to = Math.max(0, Math.min(max, (continuing ? move.to : top) + dy));
+        if (to === top) return stop();
+        event.preventDefault();
+        if (continuing && to === move.to) return;
+        move = { from: top, to, expected: top, progress: 0, last: move?.last ?? performance.now() };
+        frame ??= requestAnimationFrame(tick);
+      }
+      // 在宿主外层冒泡处理前接管，阻止重复滚动；保留事件传播和原生拖拽。
+      root.addEventListener('wheel', wheel, { passive: false });
+      const interrupts = ['pointerdown', 'keydown', 'dragstart', 'touchstart'];
+      for (const type of interrupts) root.addEventListener(type, stop, { capture: true, passive: true });
+      return () => {
+        stop();
+        root.removeEventListener('wheel', wheel);
+        for (const type of interrupts) root.removeEventListener(type, stop, true);
+      };
+    }
+
+    const listRoots = '[data-sidebar-list-area],[role=tree],[data-session-panel-activities="subagents"],.mb-channels';
+    function sessionListRoot(node) {
+      if (!node.matches('[role=tree]')) return node;
+      if (node.closest('[data-sidebar-list-area]')) return; // 新壳交给外层列表容器。
+      // 桌面旧版：分组/平铺列表自身滚动；搜索结果树与新版子代理目录由父层滚动。
+      if (node.closest('[data-subagent-panel]') || node.matches('[class*="_listArea"] [class*="_searchTree"]')) return node.parentElement;
+      if (node.matches('[class*="_menuBody"]') && node.querySelector('[role=treeitem][aria-level]')) return node;
+      if (node.matches('[class*="_listArea"] [class*="_list"]') || node.querySelector(
+        '[data-row-key^="session:"],[data-row-key^="workspace:"],template[data-mon-session],template[data-mon-child]')) return node;
+    }
+
+    // 0.4 的活动面板会按状态、时间再次排序。只分隔已达标的 done 行，保持宿主组内次序。
+    function panelOrder(list, modules) {
+      let rows = new Set(), unsubscribe;
+      function update() {
+        const state = list.getSnapshot();
+        const { minimumSteps = defaultSteps, minimumTurns = 1 } = modules.getSnapshot();
+        for (const row of rows) {
+          row.toggleAttribute('data-mon-qualified', finishedChild(state, row.dataset.activityRow, minimumSteps, minimumTurns, false));
+        }
+      }
+      return next => {
+        for (const row of rows) if (!next.has(row)) row.removeAttribute('data-mon-qualified');
+        rows = next;
+        if (!rows.size || !list) { unsubscribe?.(); unsubscribe = undefined; return; }
+        if (!unsubscribe) {
+          const stopList = list.subscribe(update), stopSettings = modules.subscribe(update);
+          unsubscribe = () => { stopList(); stopSettings(); };
+        }
+        update();
+      };
+    }
+    function mountRowLights(signals, hover, list, modules) {
+      const orderPanel = panelOrder(list, modules);
       const keyed = '[role=treeitem][data-row-key^="session:"]', marker = 'template[data-mon-session]';
       const childMarker = 'template[data-mon-child]', activity = '[data-activity-row]';
-      const targets = `${keyed},${marker},${childMarker},${activity}`;
-      const rows = new Map(), reasons = mountRowReasons();
+      const targets = `${keyed},${marker},${childMarker},${activity},${listRoots}`;
+      const rows = new Map(), reasons = mountRowReasons(), scrollers = new Map();
       // 仅在行或容器变化时批量读写。offsetTop 不受宿主重排过渡的 transform 影响。
       let fitFrame;
       function fit() {
@@ -4357,10 +4685,13 @@ window.__ModuleLoader__.load({
         }
       }, { rootMargin: '80px 0px' });
       function sync() {
-        const found = new Map(), children = new Set();
+        const found = new Map(), children = new Set(), lists = new Set(), panel = new Set();
         // 新壳空白行没有操作插槽；旧壳没有行键时由常驻的零尺寸标记确认所属行。
         for (const node of document.querySelectorAll(targets)) {
-          if (node.matches(keyed)) found.set(node, node.dataset.rowKey.slice(8));
+          if (node.matches(listRoots)) {
+            const root = sessionListRoot(node);
+            if (root) lists.add(root);
+          } else if (node.matches(keyed)) found.set(node, node.dataset.rowKey.slice(8));
           else if (node.matches(childMarker)) {
             const row = node.closest('[role=treeitem][aria-level]');
             if (row) { found.set(row, node.dataset.monChild); children.add(row); }
@@ -4368,12 +4699,19 @@ window.__ModuleLoader__.load({
             if (node.closest('[data-session-panel-activities="subagents"]')) {
               found.set(node, node.dataset.activityRow);
               children.add(node);
+              panel.add(node);
             }
           } else {
             const row = node.closest('[role=treeitem], [data-row-key], [data-session-id]');
             if (row && !row.hasAttribute('data-row-key')) found.set(row, node.dataset.monSession);
           }
         }
+        orderPanel(panel);
+        for (const [root, dispose] of scrollers) if (!lists.has(root)) {
+          dispose();
+          scrollers.delete(root);
+        }
+        for (const root of lists) if (!scrollers.has(root)) scrollers.set(root, bindListScroll(root));
         for (const [row, item] of rows) {
           if (found.get(row) === item.id) {
             // 宿主可保留行和键、只替换内容；原订阅同色时不会再次通知。
@@ -4417,6 +4755,9 @@ window.__ModuleLoader__.load({
         hover.place = undefined;
         reasons.close();
         observer.disconnect();
+        for (const dispose of scrollers.values()) dispose();
+        scrollers.clear();
+        orderPanel(new Set());
         visible?.disconnect?.();
         if (resize) resize.disconnect();
         stop();
@@ -4570,6 +4911,11 @@ window.__ModuleLoader__.load({
       const canvas = svg('svg', { 'fill-rule': 'evenodd' });
       frame.append(canvas);
       host.append(frame);
+      const layers = [[210, 8, 4.8, 3.4], [135, 5, 2.6, 2.7]];
+      function syncSpeed() {
+        const slow = motion.getSnapshot() ? 2 : 1;
+        canvas.querySelectorAll('animate').forEach((node, i) => node.setAttribute('dur', `${layers[i][3] * slow}s`));
+      }
       function draw() {
         const w = frame.clientWidth, h = frame.clientHeight;
         if (w < 48 || h < 48) return;
@@ -4578,8 +4924,7 @@ window.__ModuleLoader__.load({
         const length = guide.getTotalLength(), count = Math.ceil(length / 7);
         if (!count) return;
         const points = Array.from({ length: count }, (_, i) => guide.getPointAtLength(length * i / count));
-        const slow = matchMedia('(prefers-reduced-motion: reduce)').matches ? 2 : 1;
-        for (const [spacing, depth, amplitude, seconds] of [[210, 8, 4.8, 3.4], [135, 5, 2.6, 2.7]]) {
+        for (const [spacing, depth, amplitude] of layers) {
           const waves = Math.max(2, Math.round(length / spacing));
           const frames = Array.from({ length: 9 }, (_, n) => {
             let d = `M-5 -5H${w + 5}V${h + 5}H-5Z`;
@@ -4593,15 +4938,17 @@ window.__ModuleLoader__.load({
             return d + 'Z';
           });
           const path = svg('path', { d: frames[0] });
-          path.append(svg('animate', { attributeName: 'd', values: frames.join(';'), dur: `${seconds * slow}s`, repeatCount: 'indefinite' }));
+          path.append(svg('animate', { attributeName: 'd', values: frames.join(';'), repeatCount: 'indefinite' }));
           canvas.append(path);
         }
         guide.remove();
+        syncSpeed();
       }
+      const stop = motion.subscribe(syncSpeed);
       const resize = new ResizeObserver(draw);
       resize.observe(frame);
       refreshReflections();
-      return () => { resize.disconnect(); frame.remove(); refreshReflections(); };
+      return () => { stop(); resize.disconnect(); frame.remove(); refreshReflections(); };
     }
     function useChildIdentity({ sessionId, useSession, useSessions }) {
       const child = useSession(s => s.removed ? false : s.subagent || s.origin === 'subagent' ? true : undefined);
@@ -4661,36 +5008,68 @@ window.__ModuleLoader__.load({
       return h(Pill, { ...props, useProjection, t });
     }
 
+    // 排序看自身累计双门槛，而非本段步数、是否有绿框或主会话的模型。
+    function finishedChild(state, id, minimum, turns, running) {
+      const child = state?.byId?.[id], projection = state?.projectionsBySession?.[id];
+      if (child?.origin !== 'subagent' || child.removed || (running ?? child.running) ||
+          child.formatStatus === 'migration-required' || projection?.state === 'migration-required') return false;
+      const field = key => projection?.values?.[key] ?? child.projectionValues?.[key];
+      const timing = field('subagentTiming'), inbox = field('inbox'), goal = field('goal');
+      if (timing?.lastTurnCompleted !== true || timing.active || inbox?.['next-step']?.length || inbox?.['next-turn']?.length ||
+          (goal?.goal ?? goal?.current)?.phase === 'active') return false;
+      const activity = activityOf(state, id);
+      if (!Number.isSafeInteger(activity?.ownSteps) || activity.ownSteps < minimum) return false;
+      // 只刷新前端时，旧投影的自身步骤足以证明至少一轮；含继承前缀时不能借用原生累计轮数。
+      const count = activity.ownTurns ?? (activity.floor === 0 ? field('sessionStats')?.turns : undefined) ?? 1;
+      return Number.isSafeInteger(count) && count >= turns;
+    }
+
     // 旧版目录没有行插槽。仅在目录自己的投影副本里为标题附一个零尺寸标记；
     // 同名、重排、折叠和多层目录均按 entry.id 绑定，字符串化的无障碍名称仍为原文。
-    const catalogViews = new WeakMap();
-    function taggedCatalog(source, summaries) {
+    const catalogViews = new WeakMap(), childLabels = new WeakMap();
+    function taggedEntry(entry, summaries) {
+      // 新壳无描述时先展示会话标题，代理名在主标题或副标题中始终出现。
+      const name = !!summaries && !entry.label && entry.mode === 'continuable';
+      const text = name ? entry.name ?? entry.id : summaries
+        ? entry.label || summaries[entry.id]?.title || entry.id : entry.label ?? entry.id;
+      const cached = childLabels.get(entry);
+      if (cached?.name === name && cached.text === text) return cached.tagged;
+      const label = [text, h('template', { key: entry.id, 'data-mon-child': entry.id })];
+      label.toString = () => text;
+      const tagged = { ...entry, [name ? 'name' : 'label']: label };
+      childLabels.set(entry, { name, text, tagged });
+      return tagged;
+    }
+    function taggedCatalog(state, modern, statuses, minimum, turns) {
+      const { projectionsBySession: source, byId } = state;
       if (!source) return source;
       const cached = catalogViews.get(source);
-      if (cached && cached.summaries === summaries) return cached.view;
-      const view = { ...source };
-      for (const [id, snapshot] of Object.entries(source)) {
-        const entries = snapshot.values?.subagentCatalog;
-        if (!entries?.length) continue;
-        const subagentCatalog = entries.map(entry => {
-          if (entry.mode === 'external') return entry;
-          // 新壳无描述时先展示会话标题，代理名在主标题或副标题中始终出现。
-          const name = summaries && !entry.label && entry.mode === 'continuable';
-          const text = name ? entry.name ?? entry.id : summaries
-            ? entry.label || summaries[entry.id]?.title || entry.id : entry.label ?? entry.id;
-          const label = [text, h('template', { key: entry.id, 'data-mon-child': entry.id })];
-          label.toString = () => text;
-          return { ...entry, [name ? 'name' : 'label']: label };
-        });
+      if (cached && cached.byId === byId && cached.modern === modern && cached.statuses === statuses &&
+          cached.minimum === minimum && cached.turns === turns) return cached.view;
+      const summaries = modern && byId, previous = cached?.view ?? source;
+      let view = previous;
+      for (const id of directories(source).catalogs) {
+        const snapshot = source[id], front = [], bottom = [];
+        for (const entry of snapshot.values.subagentCatalog) {
+          if (entry.mode === 'external') { front.push(entry); continue; }
+          const done = finishedChild(state, entry.id, minimum, turns, statuses?.get(entry.id)?.running);
+          (done ? bottom : front).push(taggedEntry(entry, summaries));
+        }
+        const subagentCatalog = front.concat(bottom), old = previous[id].values.subagentCatalog;
+        if (subagentCatalog.every((entry, i) => entry === old[i])) continue;
+        if (view === previous) view = { ...previous };
         view[id] = { ...snapshot, values: { ...snapshot.values, subagentCatalog } };
       }
-      catalogViews.set(source, { view, summaries });
+      catalogViews.set(source, { view, byId, modern, statuses, minimum, turns });
       return view;
     }
-    function catalogReading(Catalog, props) {
+    function catalogReading(Catalog, props, modules) {
+      const statuses = props.useSessionStatus(s => s);
+      const { minimumSteps = defaultSteps, minimumTurns = 1 } = React.useSyncExternalStore(modules.subscribe, modules.getSnapshot);
       const useSessions = (select, ...args) => props.useSessions(state => {
         const result = select(state);
-        return result === state.projectionsBySession ? taggedCatalog(result, props.prepareCatalog && state.byId) : result;
+        return result === state.projectionsBySession
+          ? taggedCatalog(state, !!props.prepareCatalog, statuses, minimumSteps, minimumTurns) : result;
       }, ...args);
       return h(Catalog, { ...props, useSessions });
     }
@@ -4875,17 +5254,19 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'sessions', 'layout', 'uiWorkspace', 'uiConversation'],
       apply(ctx) {
+        const stopMotion = mountMotion();
         installDrafts(ctx, React);
         if (ctx.uiConversation?.events) installResumeLines(ctx);
         const actions = 'conversation.session.header.actions';
         decorateSlot(ctx.slots, 'conversation.input.permission', undefined, 'permission.access', (Permission, props) =>
           h(React.Fragment, null, h(Permission, props), h(ContinueButton, { key: props.sessionId,
             sessionId: props.sessionId, locked: props.locked, sessions: ctx.sessions })));
-        decorateSlot(ctx.slots, actions, 'subagent-catalog', 'subagent', catalogReading);
-        decorateSlot(ctx.slots, 'conversation.session.header.lineage', undefined, 'subagent', catalogReading);
+        const modules = moduleStore(ctx), signals = sessionLights(ctx.sessions, modules);
+        const catalogView = (Catalog, props) => catalogReading(Catalog, props, modules);
+        decorateSlot(ctx.slots, actions, 'subagent-catalog', 'subagent', catalogView);
+        decorateSlot(ctx.slots, 'conversation.session.header.lineage', undefined, 'subagent', catalogView);
         decorateSlot(ctx.slots, 'sidebar.chat.conversation', undefined, undefined, sideChildReading);
         ctx.slots.inject(actions, () => ctx.slots.register({ name: actions, id: 'mon-child-frame' }, ChildWindow));
-        const modules = moduleStore(ctx), signals = sessionLights(ctx.sessions, modules);
         decorateSlot(ctx.slots, dock, 'activity', 'chat', (Pill, props) => activityReading(Pill, props, modules, signals));
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section', id: 'mon-modules', order: 545, label: '老Mon 模块', inject: () => ({ modules }),
@@ -4907,11 +5288,11 @@ window.__ModuleLoader__.load({
         let stopRows;
         const startRows = () => {
           stopRows?.();
-          const stop = stopRows = mountRowLights(signals, hover);
+          const stop = stopRows = mountRowLights(signals, hover, ctx.sessions?.list, modules);
           return () => { if (stopRows === stop) { stop(); stopRows = undefined; } };
         };
         ctx.effect?.(() => () => {
-          closeSessionMenus(); stopRows?.(); signals.close(); modules.close(); closeBot(); deletion.reset(); disposeGlow();
+          closeSessionMenus(); stopRows?.(); signals.close(); modules.close(); closeBot(); deletion.reset(); disposeGlow(); stopMotion();
         });
         for (const [name, id, order, component] of [
           ['sidebar.workspaces.session.row.action', 'row', 300, DeleteRow],

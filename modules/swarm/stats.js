@@ -2,15 +2,8 @@
 // step/end；同一轮只计一次，重新激活仍从继承边界而非 firstLiveSeq 起算。
 const natural = n => Number.isSafeInteger(n) && n >= 0
 
-// 当前段只以成功落地的自动续接替换为界，和续接基准、分界线共用同一判定。
-export const marker = '【自动续接 · 工作摘要】\n'
-export function checkpointId(e) {
-  if (e.type !== 'user/message' || e.surfaceOp?.op !== 'replace') return
-  const { source, content } = e.data
-  if (source?.kind === 'compact-checkpoint' && source.sourceCommandId === undefined &&
-      typeof source.compactionId === 'string' && source.compactionId &&
-      content?.some(block => block.type === 'text' && block.text === marker)) return source.compactionId
-}
+import { checkpointId } from '../resume/core.js'
+export { marker, checkpointId } from '../resume/core.js'
 
 // 时间和用量只从同一条已落地的回复读取，重试前的 attempt、工具执行、尾部结算均不属于生成时间。
 function decodeReading({ stream, usage, interrupted }) {
@@ -45,13 +38,13 @@ function decodeReading({ stream, usage, interrupted }) {
 
 // 只附加独立的显示投影，不改宿主累计轮步、交接判定或续接基准。
 const activitySchema = { parse(value) {
-  if (![value.floor, value.ownSteps, value.turnSteps, value.segmentSteps, value.decodeTokens, value.decodeMs].every(natural) ||
+  if (![value.floor, value.ownSteps, value.ownTurns, value.turnSteps, value.segmentSteps, value.decodeTokens, value.decodeMs].every(natural) ||
       value.turn !== null && !natural(value.turn)) throw new Error('会话统计数据无效')
   return value
 } }
 export const activityProjection = {
-  key: 'monActivity', stateVersion: 2, stateSchema: activitySchema,
-  init: (_header, floor = 0) => ({ floor, turn: null, ownSteps: 0, turnSteps: 0, segmentSteps: 0, decodeTokens: 0, decodeMs: 0 }),
+  key: 'monActivity', stateVersion: 3, stateSchema: activitySchema,
+  init: (_header, floor = 0) => ({ floor, turn: null, ownSteps: 0, ownTurns: 0, turnSteps: 0, segmentSteps: 0, decodeTokens: 0, decodeMs: 0 }),
   apply(state, event) {
     const { type, data, seq } = event
     if (seq < state.floor) return state
@@ -60,6 +53,7 @@ export const activityProjection = {
       const turn = data.turn
       if (turn !== state.turn) state = { ...state, turn, turnSteps: 0 }
       if (type === 'step/end') return { ...state, ownSteps: state.ownSteps + 1,
+        ownTurns: state.ownTurns + (state.turnSteps === 0 ? 1 : 0),
         turnSteps: state.turnSteps + 1, segmentSteps: state.segmentSteps + 1 }
     }
     if (type === 'assistant/message') {
