@@ -1,6 +1,6 @@
 # 老Mon插件 1.5.7（完整版）
 
-**[下载正式安装包：老Mon正式版.zip](<downloads/老Mon正式版.zip?raw=true>)** · [最新 Release 与校验清单](https://github.com/SuNeK9/dsh-auto-handoff/releases/latest) · [安装或原位更新](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)
+**[下载正式安装包：老Mon正式版.zip](<downloads/老Mon正式版.zip?raw=true>)** · [最新 Release 与校验清单](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases/latest) · [安装或原位更新](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)
 
 **推荐使用自动续接，在原窗口继续更方便。** 使用 6.3 Astra 时，主会话和子代理各自到线后自动生成摘要，接着在原会话工作。你不用换窗口，也不用重新交代任务。聊天里的绿色分界线标出每次续接的位置。
 
@@ -312,7 +312,7 @@
 
 ### 维护者：发布与安装
 
-以下命令用于维护者的开发目录。公开仓库和安装包不含测试与打包工具；安装插件请使用[正式发布版](https://github.com/SuNeK9/dsh-auto-handoff/releases/latest)中的安装包。
+以下命令用于维护者的开发目录。公开仓库和安装包不含测试与打包工具；安装插件请使用[正式发布版](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases/latest)中的安装包。
 
 停写后按 `test/release/v130/components.mjs` 和 `package.json` 一致的 **41 项清单**取最新源码，使用独立后缀保留历史包。核对压缩包内路径、次序与文件内容；更新桌面端前备份当前安装，原位替换差异，再从活动 Profile 解析前后端入口，核对实际加载目录和发布内容。**只生成 ZIP 不算安装。** 正式包的「上下文触发交接线」默认 240,000 tokens，「步数交接线」默认 65 步，等待超时为 900 秒。
 
