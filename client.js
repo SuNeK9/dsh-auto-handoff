@@ -764,7 +764,7 @@ window.__ModuleLoader__.load({
       const sidebar = target === 'sidebar';
       const title = { sidebar: '显示侧栏绿框', handoff: '显示交接绿框', resume: '显示续接绿框' }[target];
       const hint = sidebar
-        ? `自动续接看本段步数，其他模式看累计步数。6.3 Astra 或 gemini-4-neon-high 会话从第 ${minimum + 1} 步起显示常亮绿框。关闭不影响侧栏红框或自动模式。`
+        ? `自动续接看本段步数，其他模式看累计步数。6.3 Astra 或 gemini-4-neon-high 主会话从第 ${minimum + 1} 步起显示常亮绿框。关闭只隐藏常规绿框。子代理自身累计步数或轮数不足时，仍显示红框。`
         : target === 'resume'
         ? `每次续接后，本段 0–${minimum} 步始终显示红框。第 ${minimum + 1} 步起，本会话开启自动续接时显示窗口绿框。隐藏绿框不影响续接或红框。`
         : `仅控制当前窗口的自动交接绿光。6.3 Astra 或 gemini-4-neon-high 累计 0–${minimum} 步时始终显示红光。`;
@@ -3196,6 +3196,9 @@ window.__ModuleLoader__.load({
       return neonWord.test(text) || neonWord.test(text.replace(/[a-z](?=[A-Z])|[A-Z](?=[A-Z][a-z])/g, '$& '));
     }
     // mon-first-setup:start
+    function compressionHint() {
+      return h('span', { 'aria-hidden': true }, '（非 6.3 Astra 免费模型即可）');
+    }
     function compressionTotal(count) {
       return Number.isSafeInteger(count) && count >= 0
         ? h('small', { className: 'mon-compression-count', 'aria-live': 'polite' }, `已为您压缩 ${count} 次`) : null;
@@ -3314,7 +3317,7 @@ window.__ModuleLoader__.load({
             h('div', null, h('h2', { id: title }, '设置自动续接'), h('small', null, '首次设置 · 之后可在' + path + '修改'))),
           h('div', null, h('div', { className: 'mon-first-pair' }, number('tokenLimit', '上下文（tokens）'), h('span', null, '或'), number('stepLimit', '续接轮数')),
             h('p', { className: 'mon-hint' }, '任一条件达到就续接。轮数分别看本段步数和助手消息条数，工具调用也可能计入。')),
-          h('div', null, h('label', null, '压缩模型',
+          h('div', null, h('label', null, '压缩模型', compressionHint(),
             h('select', { required: true, disabled: busy || !choices?.length, value: selected ? key(draft) : '',
               onChange(e) { const [provider, model] = JSON.parse(e.target.value); edit({ provider, model }); } },
               !selected && h('option', { value: '', disabled: true }, choices ? '请选择压缩模型' : '正在读取模型…'),
@@ -3377,7 +3380,7 @@ window.__ModuleLoader__.load({
           : '自动交接为旧功能，保留使用，不再维护。6.3 Astra 和 gemini-4-neon-high 主会话的上下文或步数任一达到交接线，就交给新窗口。可在输入框旁单独关闭本会话的自动交接。'),
         value.mode === 'handoff' && children,
         resume && h(React.Fragment, null,
-          h('label', { className: 'mon-model' }, '压缩模型',
+          h('label', { className: 'mon-model' }, '压缩模型', compressionHint(),
             h('select', { 'aria-label': '压缩模型', disabled: waiting || !choices?.length, value: selected ? key(value) : '',
               onChange: e => { const [provider, model] = JSON.parse(e.currentTarget.value); edit({ provider, model }); } },
               !selected && h('option', { value: '', disabled: true }, !choices ? '读取模型目录…' : value.model ? '原压缩模型不可用，请重新选择' : '请选择压缩模型'),
@@ -4308,19 +4311,27 @@ window.__ModuleLoader__.load({
         }
         for (const [id, record] of rows) {
           if (!record.views.size) continue;
-          // 只核验能显示常规灯效的主会话。切走、模型未知或投影失效时同时撤销旧提醒和在途版本。
-          if ((!record.value && record.ownSteps !== null) || !byId?.[id] || !/^[a-zA-Z0-9_-]{1,160}$/.test(id)) forget(id, record);
+          // 模型切走、行被移除或投影失效时同时撤销旧提醒和在途版本。
+          if (!record.canCheck || !byId?.[id] || !/^[a-zA-Z0-9_-]{1,160}$/.test(id)) forget(id, record);
           else versions.set(id, stamp([], byId[id]));
         }
         if (!versions.size) return;
+        const parents = new Set();
         for (const id in byId) {
           const child = byId[id];
           if (child?.origin !== 'subagent' || child.removed) continue;
-          const version = versions.get(child.parentId ?? child.parentSessionId);
-          if (version) stamp(version, child);
+          const parent = child.parentId ?? child.parentSessionId;
+          const version = versions.get(parent);
+          if (version) { parents.add(parent); stamp(version, child); }
         }
         for (const [id, version] of versions) {
           const record = rows.get(id), prev = record.version;
+          // 没有常规灯色时，有直属子仍要查；没有任何统计和子记录的空行不发请求。
+          if (!record.value && record.ownSteps !== null && !parents.has(id)) {
+            const values = snapshot.projectionsBySession?.[id]?.values ?? byId[id].projectionValues;
+            const total = activityOf(snapshot, id)?.ownSteps ?? values?.sessionStats?.steps;
+            if (!Number.isSafeInteger(total) || total < 0) { forget(id, record); continue; }
+          }
           if (prev?.length === version.length && version.every((v, i) => prev[i] === v)) continue;
           record.version = version;
           checks.set(id, version);
@@ -4377,6 +4388,7 @@ window.__ModuleLoader__.load({
       function check(snapshot, id, record) {
         const item = snapshot?.byId?.[id], p = snapshot?.projectionsBySession?.[id];
         const child = item?.origin === 'subagent';
+        if (!child) record.canCheck = false;
         if (!item || item.id !== id || item.removed || item.origin === 'side' || child !== record.child ||
             item.formatStatus === 'migration-required' || p?.state === 'migration-required') return false;
         const values = p?.values ?? item.projectionValues;
@@ -4391,7 +4403,15 @@ window.__ModuleLoader__.load({
           (!child && p?.state !== 'ready' && (p?.error || !selection || (!segmented && !values?.sessionStats)));
         if (missing && p?.state !== 'loading' && !record.attempted && !reads.has(id) &&
             typeof sessions.refreshProjections === 'function') waiting.add(id);
-        if ((!child && !selection) || (record.failed && missing) || p?.error || p?.state === 'error' || !Number.isSafeInteger(steps) || steps < 0) return false;
+        if ((!child && !selection) || p?.error || p?.state === 'error') return false;
+        // 主行的红绿提醒来自后台核验，不以本段步数已返回或常规绿框已显示为前提。
+        if (!child) record.canCheck = true;
+        else if (activity) {
+          // 先看自身累计，不能把步数已过线、轮数仍不足的子代理归入可隐藏的绿框。
+          const turns = childTurns(activity, values, item.projectionValues);
+          if (belowLimit(activity.ownSteps, rule.minimumSteps ?? defaultSteps) || belowLimit(turns, rule.minimumTurns ?? 1)) return 'red';
+        }
+        if ((record.failed && missing) || !Number.isSafeInteger(steps) || steps < 0) return false;
         return earlyCount(steps, rule.minimumSteps) ? 'red' : 'green';
       }
       function refresh() {
@@ -4404,7 +4424,7 @@ window.__ModuleLoader__.load({
         for (const [id, record] of rows) {
           const next = check(snapshot, id, record);
           if (record.views.size) {
-            if (next || record.ownSteps === null) dirty = true;
+            if (record.canCheck) dirty = true;
             else forget(id, record);
           }
           if (record.value === next) continue;
@@ -5420,6 +5440,11 @@ window.__ModuleLoader__.load({
       return h(Pill, { ...props, useProjection, t });
     }
 
+    const belowLimit = (count, limit) => Number.isSafeInteger(count) && count >= 0 && count < limit;
+    function childTurns(activity, values, fallback) {
+      // 旧投影只有明确无继承时才可以采用宿主累计轮数；未知不当作 0 轮报警。
+      return activity.ownTurns ?? (activity.floor === 0 ? (values?.sessionStats ?? fallback?.sessionStats)?.turns : undefined);
+    }
     // 排序看自身累计双门槛，而非本段步数、是否有绿框或主会话的模型。
     function finishedChild(state, id, minimum, turns, running) {
       const child = state?.byId?.[id], projection = state?.projectionsBySession?.[id];
@@ -5442,8 +5467,8 @@ window.__ModuleLoader__.load({
           (goal?.goal ?? goal?.current)?.phase === 'active') return false;
       const activity = field('monActivity');
       if (!Number.isSafeInteger(activity?.ownSteps) || activity.ownSteps < minimum) return false;
-      // 只刷新前端时，旧投影的自身步骤足以证明至少一轮；含继承前缀时不能借用原生累计轮数。
-      const count = activity.ownTurns ?? (activity.floor === 0 ? field('sessionStats')?.turns : undefined) ?? 1;
+      // 排序时，旧投影的自身步数足以证明至少一轮。
+      const count = childTurns(activity, values, fallback) ?? 1;
       return Number.isSafeInteger(count) && count >= turns;
     }
 

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-auto-resume",
-  "version": "1.5.19",
+  "version": "1.5.20",
   "description": "自动续接独立版：6.3 Astra 主会话与各级子代理原窗口续接，含图片转路径、步轮达标、侧栏排序、子代理右键删除、灯效和统计。",
   "private": true,
   "type": "module",
