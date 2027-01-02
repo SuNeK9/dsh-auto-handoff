@@ -2,6 +2,8 @@
 
 **[下载质量灵动岛（Windows）](<downloads/质量灵动岛.zip?raw=true>)** · 鼠标移到屏幕顶部，即可查看合格率、质量档位、额度进度和并发数。[使用说明](<quality-island/>)
 
+<p align="center"><img src="assets/quality-island.png" alt="质量灵动岛运行截图：合格率、S 档徽章、并发数和额度进度条"></p>
+
 **[完整版 1.5.7](<downloads/老Mon正式版.zip?raw=true>)** · **[自动续接独立版 1.5.8](<downloads/自动续接独立版.zip?raw=true>)** · [DIY 入口](<#diy-插件>) · [版本与校验清单](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases) · [完整版安装](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)
 
 两版选一个即可。只需要续接、列表和灯效，选 **[独立版](<standalone/dsh-auto-resume/>)**；需要 DIY，选完整版。
