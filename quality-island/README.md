@@ -2,7 +2,7 @@
 
 [下载独立运行包](<../downloads/质量灵动岛.zip?raw=true>) · 解压整个 `QualityIsland` 目录后双击 `QualityIsland.exe`，不用安装插件。升级时退出旧版，再把新包解压到原目录。
 
-![双号合计示例](../assets/quality-island.png)
+<p align="center"><img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/main/assets/quality-island.png?v=dual-hd-2" width="932" alt="质量灵动岛固定展开：双号合计与五栏数据"></p>
 
 ## 开始使用
 
@@ -23,7 +23,7 @@
 
 收起时暂停查询。**固定展开**用点击开关切换，**玻璃色调**用色盘或预设色块选择，**透明度**拖动滑杆调整。
 
-<img src="../assets/quality-island-settings.png" width="320" alt="右键设置：四个数值滚轮、预设色块和透明度滑杆">
+<p align="center"><img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/main/assets/quality-island-settings.png?v=dual-hd-2" width="326" alt="右键设置：四个数值滚轮、预设色块和透明度滑杆"></p>
 
 ## 数据来源
 
