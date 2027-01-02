@@ -216,7 +216,7 @@ export async function installChildren(ctx, { sessions, relay, resuming, config =
     try {
       const directoryCurrent = await bounded(project(ctx, sessions, run), payload.signal)
       if (!valid() || !directoryCurrent?.() || claims.has(key)) return
-      const note = request(ctx, run, reason)
+      const note = request(ctx, run, reason, sessions.silentChild?.(run.session))
       const row = { owner: ownerKey(run.source), cursor: run.source.seq, epoch: digest(run.info.runId), ticket: note.id, state: 'pending' }
       const saved = await bounded(record(key, row), payload.signal)
       if (!saved || !valid() || !directoryCurrent()) {

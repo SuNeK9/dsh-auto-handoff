@@ -253,6 +253,10 @@ export function installOwnership(ctx, relay, minimumTurns, transfers = {}) {
     const members = migration?.children.map(row => row.id).join('、')
     return members ? '\n子代理移植：原分工已随原编号转入本会话：' + members + '。工作自动延续，无需重复委派。' : ''
   }
-  return { begin, prepare, commit, headerOf, notice, forget,
+  function previousParent(session, target) {
+    const link = owners.get(session.id)
+    return link?.parents.includes(target) && session.header.createdAt === link.createdAt
+  }
+  return { begin, prepare, commit, headerOf, previousParent, notice, forget,
     filterCatalog(filter) { visible = filter; bind() } }
 }

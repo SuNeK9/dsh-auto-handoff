@@ -2,7 +2,8 @@ import { createCompressionStats, createModelNames, createResumeState, installRes
 import { createProgress, isAstra, automationDefaults, initialAutomation, resumeModels } from './core.js'
 import { installChildDeletion } from './delete.js'
 import { installSidebar } from './sidebar.js'
-import { installAstraImages } from './images.js'
+import { installAstraImages, installCommunication, installSettlementMarks } from './images.js'
+import { installAgentList } from './stats.js'
 import { installUpdater } from './updater.js'
 
 export const name = 'local-auto-resume'
@@ -50,7 +51,10 @@ export async function apply(ctx, config = {}) {
   const sidebar = await installSidebar(ctx, () => settings)
   let automation = runtime(settings)
   const sessions = { resumeCounters: createProgress(), ...createModelNames(ctx) }
-  installAstraImages(ctx, sessions)
+  installAstraImages(ctx, sessions, installCommunication(ctx, sessions))
+  const thresholds = { sessions, minimumSteps: () => settings.minimumSteps, minimumTurns: () => settings.minimumTurns }
+  installAgentList(ctx, thresholds)
+  installSettlementMarks(ctx, thresholds)
   const resume = createResumeState()
   const controls = {
     enabled: id => records[`session_${id}`]?.enabled !== false,

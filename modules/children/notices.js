@@ -83,12 +83,13 @@ export function alertParent(ctx, run, risk) {
     (risk.hard ? '以上为自动快照，不代表验收。请以子代理实际报告和原生结算为准。' : '仅作预警，不影响当前任务。'), alertKind)
 }
 
-export function request(ctx, run, risk) {
+export function request(ctx, run, risk, silent = false) {
   const id = randomUUID()
   const text = `${title}${marker(id)}${status(ctx, run, risk)}` +
-    `停止扩展任务，通过 send_message 向直接父 ${run.parent.id} 报告原任务和约束、已完成与未完成项、证据路径、下一步与停写状态。` +
-    `如已停写，报告和最终答复均以「${marker(id)}已停写」开头；否则如实说明。报告后结束本轮。`
-  return notice('子代理已达限额，请收尾并回报直接父', text, kind, id)
+    (silent ? '停止扩展任务，不要主动联系父代理，仅在最终答复中报告' : `停止扩展任务，通过 send_message 向直接父 ${run.parent.id} 报告`) +
+    `原任务和约束、已完成与未完成项、证据路径、下一步与停写状态。` +
+    `如已停写，${silent ? '最终答复' : '报告和最终答复均'}以「${marker(id)}已停写」开头；否则如实说明。报告后结束本轮。`
+  return notice(silent ? '子代理已达限额，请用最终答复收尾' : '子代理已达限额，请收尾并回报直接父', text, kind, id)
 }
 
 const marker = ticket => `【子收尾 ${ticket}】`

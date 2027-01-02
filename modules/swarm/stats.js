@@ -2,7 +2,8 @@
 // step/end；同一轮只计一次，重新激活仍从继承边界而非 firstLiveSeq 起算。
 const natural = n => Number.isSafeInteger(n) && n >= 0
 
-import { checkpointId } from '../resume/core.js'
+import { checkpointId, isAstra } from '../resume/core.js'
+import { matchesModel } from '../resume/resume.js'
 export { marker, checkpointId } from '../resume/core.js'
 
 // 时间和用量只从同一条已落地的回复读取，重试前的 attempt、工具执行、尾部结算均不属于生成时间。
@@ -112,4 +113,103 @@ export async function observedStats(view) {
     for (const event of events) if (!add(state, event)) return
   }
   return totals(state)
+}
+
+// 只识别实际请求的模型段；提供商路径和 Astral 等相近名字不属于 Astra。
+function listAstra(name) {
+  const model = typeof name === 'string' && name.slice(name.lastIndexOf('/') + 1)
+  return isAstra(model) && /(?:^|[^a-z])astra(?![a-z])/i.test(model)
+}
+
+// 0.2 列表直接含 id。0.3+ 原生结果只保留从根起算的名字，按宿主目录一次性
+// 关联到会话，不能按行号、末段名字、描述或调用者自己的直系目录猜测。
+async function listMembers(runtime, agent, signal) {
+  const root = runtime.rootOf(agent), members = new Map()
+  for (const entry of await runtime.listDescendants(root.id, signal)) {
+    if (entry.kind !== 'child' || entry.mode !== 'continuable') continue
+    const name = entry.path ?? entry.id
+    members.set(name, members.has(name) ? null : entry)
+  }
+  return members
+}
+
+const service = (ctx, name) => ctx.get ? ctx.get(name) : ctx[name]
+
+export async function matchesAgentModel(ctx, sessions, route, signal) {
+  if (!route?.provider || !route.model || signal?.aborted) return false
+  try {
+    return await matchesModel(service(ctx, 'llm'), sessions,
+      { provider: route.provider, model: route.model, signal }, listAstra)
+  } catch { return false }
+}
+
+// 只读一个子代理，驻留用同步投影，冷档在分支计数完成后才释放。未知数值不补零。
+export async function readAgentStats(ctx, sessions, id, parentId, signal) {
+  function valid(header, snap, cursor) {
+    const h = sessions?.ownership?.headerOf?.(header) ?? header, meta = snap?.meta?.sessionStats
+    return h?.id === id && h.origin === 'subagent' && h.parentSession === parentId && snap?.values &&
+      !snap.error && !meta?.error && meta?.registered !== false && (snap.asOfSeq == null || snap.asOfSeq === cursor)
+  }
+  try {
+    if (signal?.aborted) return
+    const live = ctx.sessions.get(id)
+    if (live) {
+      const p = ctx.sessionProjections, snap = (p.getProjections ?? p.snapshot).call(p, live, ['sessionStats'])
+      if (valid(live.header, snap, live.seq - 1)) return ownStats(live, snap.values.sessionStats)
+      return
+    }
+    const cold = await service(ctx, 'sessionQuery')?.observeSession(id, { signal })
+    if (!cold) return
+    try {
+      if (valid(cold.header, cold.projections, cold.cursor)) return await observedStats(cold)
+    } finally { cold[Symbol.dispose]?.() }
+  } catch { /* 单个冷记录损坏、缺失或投影不可读时保留原行。 */ }
+}
+
+export function agentShortfall(stats, steps, turns) {
+  if (!natural(stats?.steps) || !natural(stats.turns) || !natural(steps) || !natural(turns) || !steps || !turns ||
+      stats.steps >= steps && stats.turns >= turns) return ''
+  return `【未达标：${stats.steps}/${steps} 步、${stats.turns}/${turns} 轮】`
+}
+
+export function installAgentList(ctx, { sessions, minimumSteps, minimumTurns }) {
+  let active = true
+  const off = ctx.on('tools/post-execute', async (exec, result, next) => {
+    if (exec.name !== 'list_agents' || !exec.agent || result.isError) return next()
+    const decision = await next()
+    if (!active || decision.kind !== 'accept' || Object.hasOwn(decision, 'value') || Object.hasOwn(decision, 'content')) return decision
+    const { agent, signal } = exec, { value } = result
+    const legacy = Array.isArray(value), rows = legacy ? value : value?.agents
+    if (!Array.isArray(rows) || !rows.length || signal?.aborted) return decision
+    try {
+      // 三代均在工具执行前记录本步实际请求头；下步选模、父模型和子模型均不能代替它。
+      const route = agent.session.requestHeader?.()?.config
+      if (!await matchesAgentModel(ctx, sessions, route, signal) || !active) return decision
+      const members = legacy ? null : await listMembers(service(ctx, 'subagents'), agent, signal)
+      const steps = minimumSteps(), turns = minimumTurns(), field = legacy ? 'label' : 'description'
+      let changed
+      for (const [index, row] of rows.entries()) {
+        if (!active || signal?.aborted) return decision
+        if (row?.status !== 'running' && row?.status !== 'inactive') continue
+        const member = legacy ? row : members.get(row.name)
+        if (member?.kind !== 'child' || !member.id || !legacy && row.description !== undefined && row.description !== member.label) continue
+        const parentId = legacy ? row.parent ?? agent.id : member.parentId
+        const stats = await readAgentStats(ctx, sessions, member.id, parentId, signal)
+        const mark = agentShortfall(stats, steps, turns)
+        if (!mark) continue
+        changed ??= rows.slice()
+        changed[index] = { ...row, [field]: row[field] ? `${mark} ${row[field]}` : mark }
+      }
+      // 仅替换成功值，交给各版本原生 schema 校验、渲染；不拼接或解析显示文本。
+      if (changed && active && !signal?.aborted) return { ...decision, value: legacy ? changed : { ...value, agents: changed } }
+    } catch { /* 选模或目录服务不可用不影响原生列表。 */ }
+    return decision
+  })
+  function close() {
+    if (!active) return
+    active = false
+    off?.()
+  }
+  ctx.effect(() => close)
+  return close
 }

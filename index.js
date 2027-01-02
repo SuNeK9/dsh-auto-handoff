@@ -1,4 +1,5 @@
-import { activityProjection, ownStats } from './modules/swarm/stats.js'
+import { activityProjection, installAgentList, ownStats } from './modules/swarm/stats.js'
+import { installCommunication, installSettlementMarks } from './modules/children/communication.js'
 import { installBot } from './bot/http.js'
 import { createBotActions } from './bot/actions.js'
 import { installCompression } from './modules/lite/compact.js'
@@ -219,7 +220,7 @@ export async function apply(ctx, config = {}) {
   let compressionGate
   await installCompression(ctx, sessions, () => compressionGate?.(), runtime.resume)
   const prompts = createPromptScope(ctx, sessions)
-  installAstraImages(ctx, sessions, prompts.project)
+  installAstraImages(ctx, sessions, installCommunication(ctx, sessions, prompts.project))
   // 两个 KV 互不依赖。先等两边都结算再启用功能，不能按默认偏好抢跑。
   const [prefs, tickets] = await Promise.allSettled([
     openSettings(ctx, runtime, limits(config)),
@@ -282,6 +283,9 @@ export async function apply(ctx, config = {}) {
     revision: id => relay.autoRevision(id), exclude: excludeFromSummary, pressureHandled: true,
   }
   await ctx.inject(['llm', 'tokenMeter'], scope => installResume(scope, sessions, resumeControls, settings, runtime.resume))
+  const thresholds = { sessions, minimumSteps: settings.minimumSteps, minimumTurns: settings.minimumTurns }
+  installAgentList(ctx, thresholds)
+  installSettlementMarks(ctx, thresholds)
   const shortfall = installSwarm(ctx, relay, settings.swarmPrompt, settings.minimumTurns, prompts)
   installReceiptStream(ctx, relay)
   sessions.onEnd(event => { if (!relay.closed) void relay.end(event).catch(report) })

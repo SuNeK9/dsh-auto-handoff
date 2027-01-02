@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-auto-handoff",
-  "version": "1.5.16",
+  "version": "1.5.17",
   "description": "老Mon插件：6.3 Astra 原窗口自动续接、6.3 Astra 与 gemini-4-neon-high 主会话自动交接、手动交接与主会话作业核验、Bot 管家与定时提醒、同链历史保护，可选子代理移植与 Agent Lite",
   "private": true,
   "type": "module",
@@ -35,7 +35,8 @@
     "modules/lite/bin/jq.exe", "modules/lite/bin/bat.exe", "modules/lite/bin/7z.exe",
     "modules/lite/bin/7z.dll", "modules/lite/bin/gh.exe",
     "modules/lite/bin/machines.txt", "modules/lite/bin/NOTICE.txt",
-    "modules/children/delete.js", "modules/resume/updater.js"
+    "modules/children/delete.js", "modules/resume/updater.js",
+    "modules/children/communication.js"
   ],
   "scripts": {
     "test": "node --unhandled-rejections=strict --test test/*.test.js test/knowledge/*.test.js test/chat-schedule/*.test.js",
