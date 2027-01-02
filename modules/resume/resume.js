@@ -79,6 +79,9 @@ export function compactionFor(ctx, agent) {
   return originalEngine(ctx.get ? ctx.get('compaction') : ctx.compaction)
 }
 
+// 宿主会为同一份只读冷历史发放独立租约。只把段号挂在不可变数据上，
+// 不延长缓存或租约的寿命；每次仍由宿主判断修订、删除和冷热切换。
+const preparedLines = new WeakMap()
 // 聊天窗口可能仅加载最后一页，不能用可见行数编号。冷历史按宿主快照顺序读，不激活会话。
 export async function resumeLines(ctx, sessionId, progress, signal) {
   const live = ctx.sessions.get(sessionId)
@@ -86,20 +89,35 @@ export async function resumeLines(ctx, sessionId, progress, signal) {
   const cold = !live && await (ctx.get ? ctx.get('sessionQuery') : ctx.sessionQuery)
     .observeSession(sessionId, { projectionMode: 'none', ...(signal && { signal }) })
   try {
+    signal?.throwIfAborted()
     const view = live ?? cold, source = live ?? view.data ?? view, ids = []
     const floor = view.inheritedEventCount ?? source.inheritedEventCount ?? 0
     const end = live ? live.seq : view.cursor + 1
+    const events = !source.readEvents && !source.snapshotEvents ? source.events : null
+    const key = cold && view.source === 'prepared' && view.revision && (view.data ?? events)
+    const saved = key && preparedLines.get(key)
+    if (saved && saved.id === sessionId && saved.revision === view.revision && saved.floor === floor && saved.end === end) {
+      return saved.ids.slice()
+    }
     for (let a = floor; a < end; a += 128) {
       if (signal && a > floor) await new Promise(resolve => setImmediate(resolve))
       signal?.throwIfAborted()
       const b = Math.min(end, a + 128)
-      const rows = source.readEvents ? await source.readEvents(a, b)
-        : source.snapshotEvents ? source.snapshotEvents(a, b) : source.events.slice(a, b)
+      if (events) {
+        for (let i = a; i < b; i++) {
+          const id = checkpointId(events[i])
+          if (id) ids.push(id)
+        }
+        continue
+      }
+      const rows = source.readEvents ? await source.readEvents(a, b) : source.snapshotEvents(a, b)
       for (const event of rows) {
         const id = checkpointId(event)
         if (id) ids.push(id)
       }
     }
+    signal?.throwIfAborted()
+    if (key) preparedLines.set(key, { id: sessionId, revision: view.revision, floor, end, ids: ids.slice() })
     return ids
   } finally { if (cold) cold[Symbol.dispose]() }
 }

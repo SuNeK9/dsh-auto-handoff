@@ -80,6 +80,19 @@ export function queue() {
   }
 }
 
+// 状态事务只改顶层、配置、定时项和轮次外壳。旧活动日志与提案不会原地改写；
+// 只有进行中的末轮会补填已接纳的图片引用，单独隔离它的附件。
+function draftState(state) {
+  const copy = item => ({ ...item })
+  const bots = state.bots.map(b => {
+    const turns = b.turns.map(copy)
+    const last = b.active && turns.at(-1)
+    if (last?.files) last.files = last.files.map(copy)
+    return { ...b, turns, ...(b.source && { source: copy(b.source) }), ...(b.link && { link: copy(b.link) }) }
+  })
+  return { ...state, bots, profiles: state.profiles.map(copy), tasks: state.tasks.map(copy) }
+}
+
 // Only the owner opens/closes the KV unit. The service serializes read-modify-publish, never model calls.
 export async function createBotService(unit, model, options = {}) {
   const clock = options.clock ?? options
@@ -228,13 +241,13 @@ export async function createBotService(unit, model, options = {}) {
       return serial(async () => {
         // A reset and then a second ask can reuse the same bot id. Only the exact claim may finish.
         if (closing || jobs.get(job.id) !== work) return
-        let draft = structuredClone(state)
+        let draft = draftState(state)
         try {
           complete(draft, job, out)
           await save(draft)
         } catch {
           // The last durable claim remains non-replayable. Release the UI in memory, without another charge.
-          draft = structuredClone(state)
+          draft = draftState(state)
           complete(draft, job, { storage: true })
         }
         adopt(draft)
@@ -282,7 +295,7 @@ export async function createBotService(unit, model, options = {}) {
     const next = nextDue()
     const at = now()
     if (!next || next.at > at) return arm(next)
-    const draft = structuredClone(state), task = next.task !== undefined && draft.tasks[next.task]
+    const draft = draftState(state), task = next.task !== undefined && draft.tasks[next.task]
     let job = task ? ask(draft, findBot(draft, task.botId), task.prompt, at, task) : summarize(draft, draft.profiles[next.profile])
     // Advance the occurrence/cursor on disk BEFORE dispatch. A crash may skip it, but cannot bill it twice.
     try { await save(draft) }
@@ -304,7 +317,7 @@ export async function createBotService(unit, model, options = {}) {
         catch { /* 没有可靠的删除证据，不动原身份。 */ }
       }
       if (!gone.size || closing) return
-      const draft = structuredClone(state)
+      const draft = draftState(state)
       dropSources(draft, gone)
       await save(draft)
       adopt(draft)
@@ -368,7 +381,7 @@ export async function createBotService(unit, model, options = {}) {
           catch { throw new BotServiceError(errors.source) }
           ensureOpen()
         }
-        const draft = structuredClone(state)
+        const draft = draftState(state)
         const bot = () => findBot(draft, botId)
         let job
         switch (action) {
@@ -423,7 +436,7 @@ export async function createBotService(unit, model, options = {}) {
     if (closing) return closing
     const active = new Map(jobs)
     closing = serial(async () => {
-      const draft = structuredClone(state)
+      const draft = draftState(state)
       if (recover(draft, now(), active)) await save(draft)
     })
     if (wake !== undefined) clear(wake)

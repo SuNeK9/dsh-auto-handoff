@@ -3,7 +3,7 @@
 const natural = n => Number.isSafeInteger(n) && n >= 0
 
 import { checkpointId, isAstra } from './core.js'
-import { matchesModel } from './resume.js'
+import { matchesModel, originalEngine } from './resume.js'
 export { marker, checkpointId } from './core.js'
 
 // 时间和用量只从同一条已落地的回复读取，重试前的 attempt、工具执行、尾部结算均不属于生成时间。
@@ -166,26 +166,75 @@ export async function matchesAgentModel(ctx, sessions, route, signal) {
   } catch { return false }
 }
 
+// 0.3+ 的 summaryKeys 在投影注册表换代时更换实例（sessionStats 本身不进摘要）。
+// 只在本次挂载、本存储和查询服务内复用冷计数；目录水位不能证明日志没有追加。
+function listGeneration(ctx, memo, query) {
+  if (!memo || !query || memo.closed) return
+  try {
+    const store = service(ctx, 'sessionPersistence')
+    const keys = store?.identity && typeof store.stat === 'function' && ctx.sessionProjections?.summaryKeys?.()
+    if (keys instanceof Set && keys.has('monActivity')) {
+      const engine = originalEngine(query), saved = memo.generation
+      if (saved?.identity === store.identity && saved.keys === keys && saved.engine.deref() === engine) return saved
+      return memo.generation = { identity: store.identity, keys, engine: new WeakRef(engine), rows: new Map() }
+    }
+  } catch { /* 无法核实服务代次时仍走原生观察。 */ }
+  memo.generation = undefined
+}
+
 // 只读一个子代理，驻留用同步投影，冷档在分支计数完成后才释放。未知数值不补零。
-export async function readAgentStats(ctx, sessions, id, parentId, signal) {
+export async function readAgentStats(ctx, sessions, id, parentId, signal, memo) {
+  function belongs(header) {
+    const h = sessions?.ownership?.headerOf?.(header) ?? header
+    return h?.id === id && h.origin === 'subagent' && h.parentSession === parentId
+  }
   function valid(header, snap, cursor) {
-    const h = sessions?.ownership?.headerOf?.(header) ?? header, meta = snap?.meta?.sessionStats
-    return h?.id === id && h.origin === 'subagent' && h.parentSession === parentId && snap?.values &&
-      !snap.error && !meta?.error && meta?.registered !== false && (snap.asOfSeq == null || snap.asOfSeq === cursor)
+    const meta = snap?.meta?.sessionStats
+    return belongs(header) && snap?.values && !snap.error && !meta?.error && meta?.registered !== false &&
+      (snap.asOfSeq == null || snap.asOfSeq === cursor)
+  }
+  function fromLive(live) {
+    memo?.generation?.rows.delete(id)
+    const p = ctx.sessionProjections, snap = (p.getProjections ?? p.snapshot).call(p, live, ['sessionStats'])
+    if (valid(live.header, snap, live.seq - 1)) return ownStats(live, snap.values.sessionStats)
   }
   try {
     if (signal?.aborted) return
     const live = ctx.sessions.get(id)
-    if (live) {
-      const p = ctx.sessionProjections, snap = (p.getProjections ?? p.snapshot).call(p, live, ['sessionStats'])
-      if (valid(live.header, snap, live.seq - 1)) return ownStats(live, snap.values.sessionStats)
-      return
+    if (live) return fromLive(live)
+    let query = service(ctx, 'sessionQuery')
+    const generation = listGeneration(ctx, memo, query), rows = generation?.rows, saved = rows?.get(id)
+    if (saved && saved.parentId === parentId) {
+      let stat
+      try { stat = await service(ctx, 'sessionPersistence').stat(id, { signal }) }
+      catch { /* 不能用上次计数，交给原生查询处理。 */ }
+      if (signal?.aborted || memo.closed) return
+      // 与宿主观察器一样，查修订期间新驻留的会话优先。
+      const attached = ctx.sessions.get(id)
+      if (attached) return fromLive(attached)
+      query = service(ctx, 'sessionQuery')
+      if (generation === listGeneration(ctx, memo, query) && rows.get(id) === saved && stat?.revision === saved.revision &&
+          stat.header?.createdAt === saved.createdAt && belongs(stat.header)) return saved.stats
     }
-    const cold = await service(ctx, 'sessionQuery')?.observeSession(id, { signal })
+    if (saved && rows.get(id) === saved) rows.delete(id)
+    const cold = await query?.observeSession(id, { signal })
     if (!cold) return
+    let stats, entry
     try {
-      if (valid(cold.header, cold.projections, cold.cursor)) return await observedStats(cold)
+      if (!valid(cold.header, cold.projections, cold.cursor)) return
+      stats = await observedStats(cold)
+      const meta = cold.projections.meta?.sessionStats
+      if (rows && stats && cold.source === 'prepared' && typeof cold.revision === 'string' && cold.revision &&
+          natural(cold.header.createdAt) && natural(cold.cursor) && cold.persistedEventCount === cold.cursor + 1 &&
+          cold.projections.asOfSeq === cold.cursor && meta?.registered && meta.seq === cold.cursor) {
+        entry = { parentId, createdAt: cold.header.createdAt, revision: cold.revision, stats }
+      }
     } finally { cold[Symbol.dispose]?.() }
+    if (entry && !memo.closed && !signal?.aborted && memo.generation === generation && !rows.has(id)) {
+      if (rows.size >= 256) rows.delete(rows.keys().next().value)
+      rows.set(id, entry)
+    }
+    return stats
   } catch { /* 单个冷记录损坏、缺失或投影不可读时保留原行。 */ }
 }
 
@@ -196,41 +245,42 @@ export function agentShortfall(stats, steps, turns) {
 }
 
 export function installAgentList(ctx, { sessions, minimumSteps, minimumTurns }) {
-  let active = true
+  const memo = { closed: false }
   const off = ctx.on('tools/post-execute', async (exec, result, next) => {
     if (exec.name !== 'list_agents' || !exec.agent || result.isError) return next()
     const decision = await next()
-    if (!active || decision.kind !== 'accept' || Object.hasOwn(decision, 'value') || Object.hasOwn(decision, 'content')) return decision
+    if (memo.closed || decision.kind !== 'accept' || Object.hasOwn(decision, 'value') || Object.hasOwn(decision, 'content')) return decision
     const { agent, signal } = exec, { value } = result
     const legacy = Array.isArray(value), rows = legacy ? value : value?.agents
     if (!Array.isArray(rows) || !rows.length || signal?.aborted) return decision
     try {
       // 三代均在工具执行前记录本步实际请求头；下步选模、父模型和子模型均不能代替它。
       const route = agent.session.requestHeader?.()?.config
-      if (!await matchesAgentModel(ctx, sessions, route, signal) || !active) return decision
+      if (!await matchesAgentModel(ctx, sessions, route, signal) || memo.closed) return decision
       const members = legacy ? null : await listMembers(service(ctx, 'subagents'), agent, signal)
       const steps = minimumSteps(), turns = minimumTurns(), field = legacy ? 'label' : 'description'
       let changed
       for (const [index, row] of rows.entries()) {
-        if (!active || signal?.aborted) return decision
+        if (memo.closed || signal?.aborted) return decision
         if (row?.status !== 'running' && row?.status !== 'inactive') continue
         const member = legacy ? row : members.get(row.name)
         if (member?.kind !== 'child' || !member.id || !legacy && row.description !== undefined && row.description !== member.label) continue
         const parentId = legacy ? row.parent ?? agent.id : member.parentId
-        const stats = await readAgentStats(ctx, sessions, member.id, parentId, signal)
+        const stats = await readAgentStats(ctx, sessions, member.id, parentId, signal, legacy ? undefined : memo)
         const mark = agentShortfall(stats, steps, turns)
         if (!mark) continue
         changed ??= [...rows]
         changed[index] = { ...row, [field]: row[field] ? `${mark} ${row[field]}` : mark }
       }
       // 仅替换成功值，交给各版本原生 schema 校验、渲染；不拼接或解析显示文本。
-      if (changed && active && !signal?.aborted) return { ...decision, value: legacy ? changed : { ...value, agents: changed } }
+      if (changed && !memo.closed && !signal?.aborted) return { ...decision, value: legacy ? changed : { ...value, agents: changed } }
     } catch { /* 选模或目录服务不可用不影响原生列表。 */ }
     return decision
   })
   function close() {
-    if (!active) return
-    active = false
+    if (memo.closed) return
+    memo.closed = true
+    memo.generation = undefined
     off?.()
   }
   ctx.effect(() => close)

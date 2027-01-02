@@ -11,9 +11,14 @@
   <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/60a8bac5e98d46875373c3d96f283ae41d375c3a/assets/quality-island-settings.png" width="326" alt="灵动岛右键设置：固定展开、四项数值滚轮、玻璃色盘、预设色块和透明度滑杆">
 </p>
 
-**[下载完整版 1.5.18](<downloads/老Mon正式版.zip?raw=true>)** · **[下载自动续接独立版 1.5.18](<downloads/自动续接独立版.zip?raw=true>)** · [DIY 入口](<#diy-插件>) · [版本与校验清单](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases) · [完整版安装](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)
+**[下载完整版 1.5.19](<downloads/老Mon正式版.zip?raw=true>)** · **[下载自动续接独立版 1.5.19](<downloads/自动续接独立版.zip?raw=true>)** · [DIY 入口](<#diy-插件>) · [版本与校验清单](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases) · [完整版安装](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)
 
 两版选一个即可。只需要续接、图片转路径、列表和灯效，选 **[独立版](<standalone/dsh-auto-resume/>)**；需要 DIY 或聊天记录搜索，选完整版。
+
+**1.5.19 更新 · 翻看历史、搜索和子代理列表**
+
+- **两版共用**：滚动聊天时，如果输入区位置和光源都没变，继续播放原有映光。上翻同一份只读历史时复用自动续接分界编号。子代理列表在宿主可核实修订和统计来源时，复用未变的分支计数。
+- **完整版**：全局搜索时优先保留当前、驻留和较新会话的索引，目录相同的多次检索共享一份分页目录。Bot 管家保存状态时不再深拷贝所有旧活动日志。
 
 **1.5.18 更新 · 长会话、子代理列表和流式回复**
 
@@ -60,7 +65,7 @@
 
 ## 自动续接独立版
 
-**[下载自动续接独立版 1.5.18](<downloads/自动续接独立版.zip?raw=true>)** · [独立版源码与使用说明](<standalone/dsh-auto-resume/>) · [通用续接核心](<standalone/dsh-auto-resume/core.js>) · [SHA-256](<downloads/dsh-auto-resume-1.5.18.sha256.txt>)
+**[下载自动续接独立版 1.5.19](<downloads/自动续接独立版.zip?raw=true>)** · [独立版源码与使用说明](<standalone/dsh-auto-resume/>) · [通用续接核心](<standalone/dsh-auto-resume/core.js>) · [SHA-256](<downloads/dsh-auto-resume-1.5.19.sha256.txt>)
 
 将独立版 ZIP 解压到固定位置，选择「插件 → 添加插件」，填写本机解压后的 `dsh-auto-resume` 目录路径。安装后保留这个目录。启用后首次弹窗可直接选压缩模型，以后在 **设置 → 自动续接** 修改。压缩模型可选文本模型，不含 6.3 Astra 和 Neon 系列。主会话和各级子代理独立续接。
 
@@ -75,7 +80,7 @@
 
 **新装或未保存自动模式时，默认使用「自动续接」，初始摘要模型为 `m / group/free`。** 已保存的模式、摘要模型和会话偏好优先。自动续接已内置，无需单独加载插件。
 
-以下设置路径和功能说明以**完整版 1.5.18** 为准。打开「设置 → 老Mon 模块 → 自动模式 → 自动续接」，选择摘要模型和阈值，点「保存自动模式」。设置由所有窗口共享，下一步生效。若目录中没有初始模型，请另选可用的文本模型（不含 6.3 Astra 和 Neon 系列）。
+以下设置路径和功能说明以**完整版 1.5.19** 为准。打开「设置 → 老Mon 模块 → 自动模式 → 自动续接」，选择摘要模型和阈值，点「保存自动模式」。设置由所有窗口共享，下一步生效。若目录中没有初始模型，请另选可用的文本模型（不含 6.3 Astra 和 Neon 系列）。
 
 **什么时候续接？** 默认情况下，实时上下文达到 230000 tokens、本段完成 95 步或待发送的助手消息达到 95 条，任一条件满足就会在下次发送前续接。
 
@@ -151,7 +156,7 @@
 - 以上开关自动保存在独立本地 KV `local_mon_modules`，对当前 DSH 服务的所有窗口生效。多个窗口修改冲突时，点「刷新状态」核对后再操作。显示正在提交删除时，关闭开关不能撤回已提交的操作。
 - 五项 Lite 功能彼此独立。缺少相应的宿主服务或本机程序时，开启不代表已生效，请看模块状态。通知过滤只识别已有中英文标题和正文组合，不改系统偏好、后台任务或任务结果。插件配置 `desktopNotifications: false` 会禁用通知过滤能力。
 - **上下文压缩**：到「设置 → 老Mon 模块 → DSH 上下文压缩」关闭「禁止压缩」，填写正整数并点「保存压缩阈值」（默认 240000 tokens）。**关闭「禁止压缩」后，压缩阈值仍只适用于会话模型或实际摘要路由命中 6.3 Astra 或 Gemini 4 Neon High 的请求。** 两者均未命中时按 DSH 原生行为处理。命中时，当前会话的实时 token 数等于或超过阈值，才允许 DSH 自动或手动压缩；低于阈值或读数不可用时仍阻止。达到阈值不会主动触发压缩。这是常规压缩规则，不改变自动续接的适用范围，Gemini 4 Neon High 不会因此获得自动续接。该值与 Lite 的「压缩搜索结果」相互独立。
-- Windows x64 随包内置 fd、fzf、ripgrep、jq、bat、7-Zip 和 GitHub CLI，无需安装 Scoop。在本机 `pwsh` 中运行 `& $env:DSH_LITE help` 查看用法。`machines` 优先读取本机 QEMU，否则显示随包提供的 QEMU 11.2.0 x64 离线机型目录。可选 `scoopRoot` 可按程序覆盖内置版本。`repo` 使用本机 GitHub 登录状态联网查询。版本及许可见 [第三方声明](modules/lite/bin/NOTICE.txt)。 [补充许可声明](<downloads/third-party-notices-1.5.18.txt>) · [7-Zip 26.06 对应源码](<downloads/7z2606-src.7z?raw=true>)
+- Windows x64 随包内置 fd、fzf、ripgrep、jq、bat、7-Zip 和 GitHub CLI，无需安装 Scoop。在本机 `pwsh` 中运行 `& $env:DSH_LITE help` 查看用法。`machines` 优先读取本机 QEMU，否则显示随包提供的 QEMU 11.2.0 x64 离线机型目录。可选 `scoopRoot` 可按程序覆盖内置版本。`repo` 使用本机 GitHub 登录状态联网查询。版本及许可见 [第三方声明](modules/lite/bin/NOTICE.txt)。 [补充许可声明](<downloads/third-party-notices-1.5.19.txt>) · [7-Zip 26.06 对应源码](<downloads/7z2606-src.7z?raw=true>)
 
 ## 安装或原位更新
 
@@ -160,7 +165,7 @@
 1. 保存工作，在目标 DSH 的插件管理器核对活动 Profile。**完整版与自动续接独立版、纯交接独立版只选一个**，不要同时启用，也不要同时启用独立的 `dsh-session-delete`。如果 ENOENT 明确指向失效的 `migrated-dsh-session-delete`，请在插件管理器处理旧依赖，单纯停用可能不够。不要删除 Profile 或锁文件。
 2. **已安装旧版**：用本次选定的 ZIP 更新原先链接的安装目录，不重复添加同名包，也不要移动已链接目录。生成新版 ZIP 不会自动更新已安装的插件。
 3. **从 ZIP 安装**：先解压，选择直接含有 [package.json](package.json) 和 [cordis.patch.yml](cordis.patch.yml) 的 `dsh-auto-handoff` 文件夹，不选外层目录、开发源码或测试依赖。已使用本地目录更新的，无需再装 ZIP 或 TGZ。
-4. 完全退出并重启 DSH，核对版本为 **1.5.18**。不要叠加安装独立的 Agent Lite 来使用相同功能。只刷新页面不会更新后台；若模块页未出现或提示「插件后台版本过旧」「旧版后台，需更新插件」，请核对加载位置，更新插件并完全重启 DSH。
+4. 完全退出并重启 DSH，核对版本为 **1.5.19**。不要叠加安装独立的 Agent Lite 来使用相同功能。只刷新页面不会更新后台；若模块页未出现或提示「插件后台版本过旧」「旧版后台，需更新插件」，请核对加载位置，更新插件并完全重启 DSH。
 
 **更新时的侧栏显示**：如果只刷新了界面，后台还是旧版，当前主会话的括号和边框会使用「自动续接」按钮读到的本段进度。暂时还没有分段数据的旧会话行保留原版自身步数灯效。待任务结束后完全退出并重开 DSH，各行就能按各自的当前段显示。
 
@@ -182,12 +187,14 @@
 
 ## 版本与下载
 
-- [老Mon完整版 1.5.18](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases/tag/v1.5.18) · [完整版 SHA-256 清单](<downloads/full-1.5.18.sha256.md>)
-- [自动续接独立版 1.5.18](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases/tag/resume-v1.5.18) · [独立版 SHA-256 清单](<downloads/dsh-auto-resume-1.5.18.sha256.txt>)
+- [老Mon完整版 1.5.19](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases/tag/v1.5.19) · [完整版 SHA-256 清单](<downloads/full-1.5.19.sha256.md>)
+- [自动续接独立版 1.5.19](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases/tag/resume-v1.5.19) · [独立版 SHA-256 清单](<downloads/dsh-auto-resume-1.5.19.sha256.txt>)
 
-安装时下载对应的插件 ZIP 即可。GitHub 自动生成的 Source code 是整仓快照。完整版附带未修改的 7-Zip 26.06（x64），[对应源码](<downloads/7z2606-src.7z?raw=true>)和[补充许可声明](<downloads/third-party-notices-1.5.18.txt>)可单独下载。
+安装时下载对应的插件 ZIP 即可。GitHub 自动生成的 Source code 是整仓快照。完整版附带未修改的 7-Zip 26.06（x64），[对应源码](<downloads/7z2606-src.7z?raw=true>)和[补充许可声明](<downloads/third-party-notices-1.5.19.txt>)可单独下载。
 
 ## 验证范围
+
+1.5.19 与 1.5.18 在同一组离线合成会话对比。翻看 15 个底栏控件的聊天记录，60 次滚动触发的映光处理累计从 176.2 降到 61.7 ms（完整版）、183.9 降到 55.7 ms（独立版）。同一份 1.8 万条历史读 8 次续接分界，分页读取从 1128 次降到 141 次；每次换快照时仍读 1128 次。完整版全库超出缓存预算后，4 次复搜读取 64000 → 16800 条；普通单会话检索基本持平。数字只表示这些操作，不是整页耗时或模型生成速度。
 
 1.5.18 使用桌面 Node 24.21 和 Chrome 159，对比 1.5.17 与本版的合成场景。2500 条聊天消息、1440 行列表、90 批同组移动和行复用等变更中，两版全页行查询都从 90 次降至 0 次。完整版管家的 24 次流式更新中，历史回答重复渲染从 1440 次降至 0 次，当前回复仍更新 24 次。6 万条事件建索引后，每次新增 2 条并复搜，24 次共读取 48 条新增事件。数字反映这些操作的工作量，不是模型速度。
 

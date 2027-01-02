@@ -156,12 +156,19 @@ function chatLine({ type, data, seq, time, surfaceOp }, child, turn, turnSeq) {
   const kind = m?.source?.kind, relay = user && child && kind === 'agent-message' && m.source.form === 'relay'
   if (!Array.isArray(m?.content) || (user ? m.role !== 'user' || (kind !== 'user' && !relay)
     : m.role !== 'assistant' || kind !== 'model')) return
-  const parts = []
-  for (const block of m.content) if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
-  // 0.2 把分工正文当用户输入；0.3/0.4 用 relay。剔除宿主额外拼接的发件人和回报指令块。
-  if (relay && /^Agent .+ sent a message: $/.test(parts[0])) parts.shift()
-  if (child && user && m.content.length > 1 && /^(Your parent agent id is |Your final answer is delivered automatically if your parent )/.test(parts.at(-1))) parts.pop()
-  const text = parts.join('\n')
+  let text
+  const single = m.content.length === 1 && m.content[0]
+  if (single && !relay) {
+    if (single.type !== 'text' || typeof single.text !== 'string') return
+    text = single.text
+  } else {
+    const parts = []
+    for (const block of m.content) if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+    // 0.2 把分工正文当用户输入；0.3/0.4 用 relay。剔除宿主额外拼接的发件人和回报指令块。
+    if (relay && /^Agent .+ sent a message: $/.test(parts[0])) parts.shift()
+    if (child && user && m.content.length > 1 && /^(Your parent agent id is |Your final answer is delivered automatically if your parent )/.test(parts.at(-1))) parts.pop()
+    text = parts.join('\n')
+  }
   if (text) return { role: m.role, messageId: m.id, text, seq, time, turn: data.turn ?? turn, turnSeq, step: data.step, ...(relay && { relay }) }
 }
 
@@ -188,14 +195,14 @@ async function chatIndex(view, current, check, prefix) {
     }
     if (b < end) await new Promise(resolve => setImmediate(resolve))
   }
-  // 直到整段读取成功才合并，取消或并发查询不会改动另一页的快照。
-  const rows = !prefix ? added : added.length ? prefix.rows.concat(added) : prefix.rows
-  return { rows, size, header, end, floor, start, turn, turnSeq, mode, title, label, revision }
+  // 此处尚未提交。取消检索或只显示前一会话的结果时，不改动现有索引。
+  return { rows: added, prefix, count: (prefix?.count ?? 0) + added.length,
+    size, header, end, floor, start, turn, turnSeq, mode, title, label, revision }
 }
 
-function beforeRow(rows, before) {
-  if (before == null) return rows.length
-  let lo = 0, hi = rows.length
+function beforeRow({ rows, count }, before) {
+  if (before == null) return count
+  let lo = 0, hi = count
   while (lo < hi) {
     const mid = (lo + hi) >>> 1
     if (rows[mid].seq < before) lo = mid + 1
@@ -208,19 +215,29 @@ function beforeRow(rows, before) {
 export function createHistorySearch(ctx, relay) {
   const pages = new Map(), cache = new Map(), waiting = [], lifetimes = new WeakMap()
   const capacity = 12 * 1024 * 1024 // 按可见文本的 UTF-16 长度与消息元数据估算。
-  let size = 0, busy = 0
-  function remember(id, entry) {
-    size -= cache.get(id)?.size ?? 0
+  const maxEntries = 4096
+  let size = 0, busy = 0, directoryPage
+  function commit(id, entry, admit) {
+    const prior = cache.get(id), { prefix } = entry
+    if (prefix) {
+      // 已发出的读者只查各自的 count 以内。并发写者先完成时，后来者不能
+      // 沿用刚增长的尾部；未获缓存配额的结果也不得扩大旧缓存。
+      const rows = admit && prior === prefix && prefix.rows.length === prefix.count
+        ? prefix.rows : prefix.rows.slice(0, prefix.count)
+      for (const row of entry.rows) rows.push(row)
+      entry.rows = rows
+      entry.prefix = undefined
+    }
+    if (!admit || entry.count !== entry.rows.length) return
+    size -= prior?.size ?? 0
     cache.delete(id)
-    if (entry.size > capacity) return entry
     cache.set(id, entry)
     size += entry.size
-    while (size > capacity || cache.size > 4096) {
+    while (size > capacity || cache.size > maxEntries) {
       const first = cache.keys().next().value
       size -= cache.get(first).size
       cache.delete(first)
     }
-    return entry
   }
 
   async function limited(task) {
@@ -254,9 +271,18 @@ export function createHistorySearch(ctx, relay) {
     const page = cursor == null ? { key, index: 0, ids: current ? [{ id: sessionId }] : await limited(() => list(sessionId, signal)) } : pages.get(cursor)
     check()
     if (page?.key !== key) return
-    const match = new RegExp(RegExp.escape(query), 'iu'), hits = []
-    let { index, before } = page
+    // 常用汉字、数字及 ASCII 标点没有大小写折叠；其它查询仍按 Unicode /iu 匹配。
+    const match = /^[\x00-\x40\x5b-\x60\x7b-\x7f\u3400-\u9fff]+$/.test(query) ? null : new RegExp(RegExp.escape(query), 'iu')
+    const hits = []
+    let { index, before, budget = capacity } = page
     const deadline = performance.now() + 150
+
+    // 只有本次刚列出的修订号才能直读，续页必须重新核验删除、重开与修改。
+    function cached(row) {
+      if (cursor || !row.revision) return
+      const saved = cache.get(row.id)
+      if (saved?.revision === row.revision && saved.header.createdAt === row.createdAt && !ctx.sessions.get(row.id)) return saved
+    }
 
     async function load({ id, createdAt, revision }) {
       let view
@@ -273,14 +299,14 @@ export function createHistorySearch(ctx, relay) {
           // 即使复用了编号和头部，重开后的新实例也不能接着旧日志追加。
           if (live && saved.lifetime === lifetime && saved.header === live.header &&
               saved.floor === (live.inheritedEventCount ?? live.data?.inheritedEventCount ?? 0)) {
-            if (saved.end === live.seq) return remember(id, saved)
+            if (saved.end === live.seq) return saved
             if (saved.end < live.seq) prefix = saved
           }
           if (!live && saved.revision && (!revision || saved.revision === revision)) {
             // 续页沿用旧目录，冷记录可能已被删除。首屏全局直接使用刚枚举的修订号。
             const latest = !cursor && revision || (await ctx.sessionPersistence.stat(id, { signal }))?.revision
             if (!latest) return
-            if (latest === saved.revision) return remember(id, saved)
+            if (latest === saved.revision) return saved
           }
         }
         if (!live) view = await (ctx.get?.('sessionQuery') ?? ctx.sessionQuery).observeSession(id, { signal, projectionMode: 'none' })
@@ -289,7 +315,7 @@ export function createHistorySearch(ctx, relay) {
         if (source.header.id !== id || (createdAt != null && source.header.createdAt !== createdAt)) return
         const entry = await chatIndex(source, current, check, prefix)
         entry.lifetime = lifetime
-        return remember(id, entry)
+        return entry
       } catch (error) {
         check()
         if (current) throw error
@@ -299,7 +325,21 @@ export function createHistorySearch(ctx, relay) {
     outer: while (index < page.ids.length) {
       check()
       if (index && index % 128 === 0) await new Promise(resolve => setImmediate(resolve))
-      const group = await Promise.all(page.ids.slice(index, index + 2).map(row => limited(() => load(row))))
+      const pair = page.ids.slice(index, index + 2)
+      const ready = pair.map(cached)
+      const group = ready.every(Boolean) ? ready
+        : await Promise.all(pair.map((row, i) => ready[i] ?? limited(() => load(row))))
+      check()
+      // 按次序接纳两项，包括首项填满结果时已预读的下一项。只给实际跨过的
+      // 会话扣翻页预算，超出配额的旧记录仍参与匹配，但不赶走前面的热记录。
+      let available = budget
+      for (let i = 0; i < group.length; i++) {
+        const entry = group[i], { id } = pair[i]
+        if (!entry || relay.deleting?.has(id)) continue
+        const admit = index + i < maxEntries && entry.size <= available
+        commit(id, entry, admit)
+        if (admit) available -= entry.size
+      }
       for (const entry of group) {
         check()
         const { id } = page.ids[index]
@@ -307,10 +347,10 @@ export function createHistorySearch(ctx, relay) {
           const { rows, floor, mode, header } = entry
           const title = entry.title || entry.label || header.id
           const parentId = header.origin === 'subagent' ? (relay.sessions?.ownership?.headerOf(header) ?? header).parentSession : undefined
-          for (let i = beforeRow(rows, before) - 1; i >= 0; i--) {
+          for (let i = beforeRow(entry, before) - 1; i >= 0; i--) {
             const row = rows[i]
             if (!current && row.seq < floor) break
-            const at = row.text.search(match)
+            const at = match ? row.text.search(match) : row.text.indexOf(query)
             if (at < 0) continue
             const a = Math.max(0, at - 64), b = at + query.length + 96
             const text = ((a ? '…' : '') + row.text.slice(a, b) + (b < row.text.length ? '…' : '')).toWellFormed()
@@ -320,6 +360,7 @@ export function createHistorySearch(ctx, relay) {
               break
             }
           }
+          if (index < maxEntries && entry.size <= budget) budget -= entry.size
         }
         before = undefined
         index++
@@ -329,8 +370,19 @@ export function createHistorySearch(ctx, relay) {
     }
     if (index === page.ids.length) return { ok: true, hits }
     const next = crypto.randomUUID()
+    // 连续输入时新请求仍然枚举最新目录；仅完整顺序、修订与驻留状态相同的
+    // 游标共享只读数组，避免 24 个分页游标各自保留一整份目录。
+    let ids = page.ids
+    if (!current) {
+      const prior = pages.get(directoryPage)?.ids
+      if (!cursor && prior?.length === ids.length && ids.every((row, i) => {
+        const old = prior[i]
+        return old.id === row.id && old.createdAt === row.createdAt && old.revision === row.revision && old.live === row.live
+      })) ids = prior
+      directoryPage = next
+    }
     if (pages.size >= 24) pages.delete(pages.keys().next().value)
-    pages.set(next, { ...page, index, before })
+    pages.set(next, { key, ids, index, before, budget })
     return { ok: true, hits, next }
   }
 }

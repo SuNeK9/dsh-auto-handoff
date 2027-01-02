@@ -928,14 +928,25 @@ window.__ModuleLoader__.load({
     }
     function mountReflections(root) {
       const forced = window.matchMedia('(forced-colors: active)'), maps = new Map();
-      let pending, settleTimer, previous = [];
+      let pending, settleTimer, previous = [], reflected;
+      const sameBox = (a, b) => a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
       function unchanged(s, i) {
         const p = previous[i];
-        return p?.node === s.node && s.x === p.x && s.y === p.y && s.r.width === p.r.width && s.r.height === p.r.height &&
-          s.color === p.color && s.power === p.power && s.auto === p.auto && s.hot === p.hot && s.wave === p.wave &&
-          s.receiver === p.receiver && (!s.receiver || maps.get(s.node)?.parentNode === s.node);
+        return p?.node === s.node && sameBox(s.r, p.r) && s.color === p.color && s.power === p.power &&
+          s.auto === p.auto && s.hot === p.hot && s.wave === p.wave && s.local === p.local && s.receiver === p.receiver &&
+          (!s.receiver || (maps.get(s.node)?.parentNode === s.node && s.width === p.width && s.height === p.height &&
+            s.border.every((v, j) => v === p.border[j])));
       }
-      function schedule() {
+      function sameRows(rows, prior) {
+        return rows.length === prior.length && rows.every((s, i) => s.color === prior[i].color && sameBox(s.r, prior[i].r));
+      }
+      function sameFrame(frame, prior) {
+        return frame === prior || (frame && prior && frame.blue === prior.blue && frame.red === prior.red &&
+          sameBox(frame.box, prior.box) && frame.tile === prior.tile && frame.strips.length === prior.strips.length &&
+          frame.strips.every((s, i) => s.start === prior.strips[i].start && s.delay === prior.strips[i].delay));
+      }
+      function schedule(scrollOnly) {
+        if (scrollOnly !== true) reflected = undefined; // 在排队检查前失效，同帧交互、变色、缩放始终优先。
         if (pending != null || settleTimer != null || document.hidden) return;
         const wait = paintAfter - performance.now();
         if (wait > 0) {
@@ -961,7 +972,12 @@ window.__ModuleLoader__.load({
           if (box) group.push(box);
         }
         const changed = sources.length !== previous.length || !sources.every(unchanged);
+        // 聊天滚动与流式跟随时，吸底输入栏常常原地不动。逐帧核对光源和位置，
+        // 仅纯滚动且输入未变时由既有动画继续播放，不重写渐变、枚举映光层动画或重新校时。
+        if (reflected && !changed && sameFrame(frame, reflected.frame) &&
+            sameRows(rows.red, reflected.red) && sameRows(rows.green, reflected.green)) return;
         previous = sources;
+        reflected = { frame, red: rows.red, green: rows.green };
         for (const [node, map] of maps) {
           if (targets.has(node)) continue;
           resize.unobserve(node);
@@ -1001,7 +1017,11 @@ window.__ModuleLoader__.load({
       // 不观察编辑器文字，也不让本层的样式回写触发下一轮重排。
       const changes = new MutationObserver(batch => {
         for (const { target, type, addedNodes, removedNodes } of batch) {
-          if (target.closest('.mon-light-map,[data-input-scroll],[contenteditable=true]')) continue;
+          const ignored = target.closest('.mon-light-map,[data-input-scroll],[contenteditable=true]');
+          if (ignored) {
+            if (type === 'childList' && removedNodes.length && ignored.classList.contains('mon-light-map')) reflected = undefined;
+            continue;
+          }
           if (type !== 'childList' || changedNodes(addedNodes) || changedNodes(removedNodes)) return schedule();
         }
       });
@@ -1017,7 +1037,9 @@ window.__ModuleLoader__.load({
       let rowTimer;
       function rowsChanged() { if (rowTimer == null) schedule(); }
       function onScroll({ target }) {
-        if (target === window || target.contains(root) || root.contains(target)) return schedule();
+        if (target === window || target.contains(root)) return schedule(true);
+        // 长草稿内部滚动不移动工具栏；这些子树内的节点也不参与投光或受光。
+        if (root.contains(target) && !target.closest('[data-input-scroll],[contenteditable=true]')) return schedule(true);
         for (const row of litRows) if (target.contains(row)) {
           clearTimeout(rowTimer);
           rowTimer = setTimeout(() => { rowTimer = undefined; schedule(); }, 80);

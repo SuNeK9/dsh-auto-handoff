@@ -29,7 +29,11 @@ function transfer(row) {
 // 回答结束不表示交接结束。每次读取只跟踪原交接 id，不能将下一次交接的结果归给上一轮。
 export function viewActivity(activity, lookup) {
   if (!activity) return
-  const view = structuredClone(activity), prior = activity.handoff
+  // 活动的事件、代理读数及交接状态均为扁平记录。返回独立副本，避免为每轮
+  // 普通状态读取走一遍通用序列化；仍按本次原交接 id 刷新未结束的活动。
+  const prior = activity.handoff
+  const view = { ...activity, events: activity.events.map(e => ({ ...e })),
+    ...(activity.agent && { agent: { ...activity.agent } }), ...(prior && { handoff: { ...prior } }) }
   if (!prior?.pending || !prior.id || !lookup) return view
   try {
     const current = transfer(lookup(prior.sessionId))
