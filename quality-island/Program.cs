@@ -20,7 +20,7 @@ namespace QualityIsland
     public sealed class Sample
     {
         public string kind { get; set; }
-        public long? total_usd { get; set; }
+        public int accountIndex { get; set; }
         public string synced_at { get; set; }
         public int? passed { get; set; }
         public int? judged { get; set; }
@@ -43,21 +43,44 @@ namespace QualityIsland
     // Local activity should update even while the quality page is loading.
     internal sealed class BusyFeed
     {
-        readonly string endpoint;
         sealed class Provider { public string id { get; set; } public int busy { get; set; } }
-        sealed class OnlineSessions { public int? totalBusy { get; set; } public Provider[] providers { get; set; } }
-        internal string[] ProviderIds;
+        sealed class OnlineSessions
+        {
+            public int? totalBusy { get; set; }
+            public int? totalSessions { get; set; }
+            public Provider[] providers { get; set; }
+        }
         static readonly HttpClient client = new HttpClient(new HttpClientHandler { UseProxy = false }) {
             Timeout = TimeSpan.FromSeconds(3)
         };
-        readonly JavaScriptSerializer json = new JavaScriptSerializer();
-        readonly Action<int?> publish;
+        readonly string endpoint;
+        readonly string[] ids;
+        readonly Action<int?, int?> publish;
         CancellationTokenSource polling;
 
-        internal BusyFeed(string endpoint, Action<int?> publish)
+        internal BusyFeed(string endpoint, string[] ids, Action<int?, int?> publish)
         {
-            this.endpoint = endpoint;
-            this.publish = publish;
+            this.endpoint = endpoint; this.ids = ids; this.publish = publish;
+        }
+
+        async Task<OnlineSessions> ReadAsync(JavaScriptSerializer json, CancellationToken token)
+        {
+            using (var response = await client.GetAsync(endpoint, token).ConfigureAwait(false))
+            {
+                response.EnsureSuccessStatusCode();
+                var text = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var data = json.Deserialize<OnlineSessions>(text);
+                // Filtering only affects live concurrency. The gateway already
+                // supplies its three-minute online session count in totalSessions.
+                if (data != null && data.providers != null && ids != null && ids.Length > 0)
+                {
+                    int busy = 0;
+                    foreach (var provider in data.providers)
+                        if (Array.IndexOf(ids, provider.id) >= 0) busy += provider.busy;
+                    data.totalBusy = busy;
+                }
+                return data;
+            }
         }
 
         internal async void SetActive(bool active)
@@ -73,28 +96,15 @@ namespace QualityIsland
             {
                 polling = current;
                 var token = current.Token;
+                var json = new JavaScriptSerializer();
                 while (!token.IsCancellationRequested)
                 {
                     var next = Task.Delay(1000, token);
-                    int? count = null;
-                    try
-                    {
-                        using (var response = await client.GetAsync(endpoint, token))
-                        {
-                            response.EnsureSuccessStatusCode();
-                            var data = json.Deserialize<OnlineSessions>(await response.Content.ReadAsStringAsync());
-                            if (data != null && data.providers != null && ProviderIds != null && ProviderIds.Length > 0)
-                            {
-                                count = 0;
-                                foreach (var provider in data.providers)
-                                    if (Array.IndexOf(ProviderIds, provider.id) >= 0) count += provider.busy;
-                            }
-                            else if (data != null) count = data.totalBusy;
-                        }
-                    }
+                    OnlineSessions data = null;
+                    try { data = await ReadAsync(json, token); }
                     catch (Exception e) { Debug.WriteLine(e.Message); }
                     if (token.IsCancellationRequested) return;
-                    publish(count);
+                    publish(data == null ? null : data.totalBusy, data == null ? null : data.totalSessions);
                     try { await next; }
                     catch (OperationCanceledException) { return; }
                 }
@@ -123,7 +133,7 @@ namespace QualityIsland
             }
         }
 
-        internal static void Start(string qualityPage, Action<Sample> publish, Action<long?> publishUsage)
+        internal static void Start(string qualityPage, Action<Sample> publish, Action<int> sampleUsage)
         {
             pageUrl = qualityPage;
             int owner = Process.GetCurrentProcess().Id;
@@ -159,7 +169,7 @@ namespace QualityIsland
                                     while ((line = await reader.ReadLineAsync()) != null)
                                     {
                                         var sample = json.Deserialize<Sample>(line);
-                                        if (sample != null && sample.kind == "usage") publishUsage(sample.total_usd);
+                                        if (sample != null && sample.kind == "usage") sampleUsage(sample.accountIndex);
                                         else publish(sample != null && sample.judged.HasValue ? sample : null);
                                     }
                                 }
@@ -227,6 +237,8 @@ namespace QualityIsland
             using (var instance = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\QualityIsland.Desktop", out first))
             {
                 if (!first) { instance.Set(); return; }
+                System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+                System.Net.ServicePointManager.DefaultConnectionLimit = 8;
                 var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
                 var sources = Sources.Load();
                 if (sources == null) { app.Shutdown(); return; }
@@ -307,14 +319,27 @@ namespace QualityIsland
                 SetWindowLong(hwnd, -20, GetWindowLong(hwnd, -20) | 0x80 | 0x08000000);
                 EnablePinInput(hwnd);
             };
-            string quality = "正在同步…", concurrency = "—", limit = "—", spending = "—";
+            var providerIds = options.providerIds;
+            var names = options.accounts == null ? new string[0] : Array.ConvertAll(options.accounts, a => a.name);
+            var usageFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, options.providersFile ?? "providers.json");
+            string quality = "正在同步…", limit = "—", spending = "—";
+            int? concurrency = null, sessions = null;
             Action updateTitle = () => Title = (island.Dual ? "双号合计 · " : "") + "质量灵动岛  " + quality
-                + "  并发 / 上限 " + concurrency + "/" + limit + "  总消费 " + spending;
-            var activity = new BusyFeed(sources.BusyUrl, count => {
-                concurrency = count.HasValue ? count.Value.ToString() : "—";
-                island.UpdateBusy(count);
+                + "  实时 / 最高 / 上限 " + (concurrency.HasValue ? concurrency.ToString() : "—")
+                + "/" + (sessions.HasValue ? sessions.ToString() : "—") + "/" + limit + "  总消费 " + spending;
+            var activity = new BusyFeed(sources.BusyUrl, providerIds, (count, online) => {
+                if (concurrency == count && sessions == online) return;
+                if (concurrency != count) island.UpdateBusy(count);
+                if (sessions != online) island.UpdateSessions(online);
+                concurrency = count; sessions = online;
                 updateTitle();
-            }) { ProviderIds = options.providerIds };
+            });
+            var usage = new UsageFeed(options.usageUrl, usageFile, providerIds, names, amount =>
+                Dispatcher.BeginInvoke(new Action(() => {
+                    spending = amount > 0 ? amount.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) + "$" : "—";
+                    island.UpdateUsage(amount);
+                    updateTitle();
+                })));
             island.RefreshChanged += value => activity.SetActive(value > 0);
             SystemEvents.DisplaySettingsChanged += Reposition;
             Closed += (s, e) => {
@@ -337,11 +362,7 @@ namespace QualityIsland
                                 ? tier.degraded_1h_pct.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "%" : "—");
                     }
                     updateTitle();
-                })), amount => Dispatcher.BeginInvoke(new Action(() => {
-                    spending = amount > 0 ? amount.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) + "$" : "—";
-                    island.UpdateUsage(amount);
-                    updateTitle();
-                })));
+                })), async index => await usage.Sample(index).ConfigureAwait(false));
             };
         }
 

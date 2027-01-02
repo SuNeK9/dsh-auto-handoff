@@ -1,12 +1,9 @@
-import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
 import { combineAccounts, readQuality } from './accounts.mjs';
 
-const usageFile = fileURLToPath(new URL('./usage.py', import.meta.url));
 const configFile = new URL('./accounts.json', import.meta.url);
 const channel = createConnection(String.raw`\\.\pipe\quality-island-${globalThis.islandOwner}`);
 const closed = new Promise(resolve => channel.once('close', resolve));
@@ -50,19 +47,6 @@ async function fromPage(page) {
   return { summary };
 }
 
-function sampleUsage(slot) {
-  if (!source?.usageUrl || slot.usage) return;
-  slot.usage = execFile('python', ['-B', usageFile, String(slot.index)], { windowsHide: true, timeout: 12000 }, (error, output) => {
-    slot.usage = null;
-    if (error || !output.trim() || !Number.isFinite(Number(output))) return;
-    slot.spend = Number(output);
-    if (slots.every(s => s.spend !== null)) {
-      const total = slots.reduce((sum, s) => sum + s.spend, 0);
-      publish({ kind: 'usage', total_usd: Math.round(total) });
-    }
-  });
-}
-
 async function sampleQuality(page, slot, refreshTiers) {
   if (slot.reading) return;
   slot.reading = true;
@@ -89,7 +73,7 @@ try {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  slots = (source?.accounts ?? [null]).map((account, index) => ({ account, index, summary: null, spend: null }));
+  slots = (source?.accounts ?? [null]).map((account, index) => ({ account, index, summary: null, reading: false }));
   task = await createTaskSpace(`quality-island-feed-${globalThis.islandOwner}`);
   const page = task.page('p1');
   if (!source) await watchSummary(page);
@@ -113,7 +97,7 @@ try {
     next = (next + 1) % slots.length;
     lastStart = Date.now();
     schedule();
-    sampleUsage(slot);
+    if (source?.usageUrl) publish({ kind: 'usage', accountIndex: slot.index });
     void sampleQuality(page, slot, next === 0);
   }
   function schedule() {
@@ -131,7 +115,6 @@ try {
   controls.close();
 } finally {
   clearTimeout(timer);
-  for (const slot of slots) slot.usage?.kill();
   channel.destroy();
   await task?.finish({ keep: [] });
 }

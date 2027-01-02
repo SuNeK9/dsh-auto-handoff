@@ -51,60 +51,62 @@ namespace QualityIsland
                 remainder -= step;
             }
 
-            // Trace the dye backwards through moving, counter-rotating eddies. The
-            // cubic falloff joins each vortex to the surrounding current smoothly.
-            for (int i = 0; i < Width; ++i)
-                for (int j = 0; j < Height; ++j)
-                {
-                    int k = j * Width + i;
-                    u[k] = (i + .5) * Span / Width;
-                    v[k] = (j + .5) / Height - .5;
-                }
-            for (int n = 0; n < 7; ++n)
+            // Vortex centres advance by at least 1.5 - 2*.38. Both edges
+            // therefore stay ordered even with the full .38 radius variation.
+            for (int n = 0; n < currents.Length; ++n)
             {
                 double phase = 2.43 * n;
                 double cx = .38 + 1.5 * n + .38 * Math.Sin(phase + .62 * time + .025 * x);
                 double cy = .34 * Math.Sin(1.6 * phase - .84 * time + .024 * y);
                 double radius = 1.03 + .19 * Math.Cos(phase + .5 * time);
                 double spin = (n % 2 == 0 ? 1 : -1) * (3.35 + 2.03 * Math.Sin(phase + time + .033 * z));
-                Twist(cx, cy, radius, spin);
+                currents[n] = new Current { X = cx, Y = cy, Radius = radius, Inv = 1 / (radius * radius), Spin = spin };
             }
             double drift = .87 * time + .024 * y, tide = .54 * time - .019 * z;
-            for (int k = 0; k < pixels.Length; ++k)
+            int first = 0;
+            for (int i = 0; i < Width; ++i)
             {
-                double a = u[k], b = v[k];
-                double stream = b + .19 * Math.Sin(2.34 * a + 2.1 * b - drift)
-                    + .076 * Math.Sin(4.6 * a - 3 * b + tide);
-                double hue = .88 + .122 * a + .39 * stream - offset + .049 * Math.Sin(3.3 * a + 7 * stream + tide);
-                int rgb = palette[(int)((hue - Math.Floor(hue)) * 1024) & 1023];
-                // A narrow highlight follows the folds of the dye, not the screen edges.
-                double light = .5 + .5 * Math.Cos(13 * stream + 1.7 * a - drift);
-                double shine = light * light * light * .36;
-                double gain = (.79 + .21 * light) * (1 - shine);
-                int r = (int)((rgb >> 16) * gain + 255 * shine);
-                int g = (int)(((rgb >> 8) & 255) * gain + 255 * shine);
-                int blue = (int)((rgb & 255) * gain + 255 * shine);
-                pixels[k] = (r << 16) | (g << 8) | blue;
+                double column = (i + .5) * Span / Width;
+                while (first < currents.Length && column - currents[first].X > currents[first].Radius) ++first;
+                for (int j = 0; j < Height; ++j)
+                {
+                    double a = column, b = (j + .5) / Height - .5;
+                    // Recheck the deflected position after each twist, not the original column.
+                    for (int n = first; n < currents.Length; ++n)
+                    {
+                        double du = a - currents[n].X;
+                        if (du < -currents[n].Radius) break;
+                        if (du > currents[n].Radius) continue;
+                        double dv = (b - currents[n].Y) * 1.55;
+                        double weight = 1 - (du * du + dv * dv) * currents[n].Inv;
+                        if (weight <= 0) continue;
+                        double angle = currents[n].Spin * weight * weight * weight;
+                        double c = Math.Cos(angle), s = Math.Sin(angle);
+                        a = currents[n].X + du * c - dv * s;
+                        b = currents[n].Y + (du * s + dv * c) / 1.55;
+                    }
+                    pixels[j * Width + i] = Dye(a, b, drift, tide);
+                }
             }
             image.WritePixels(new Int32Rect(0, 0, Width, Height), pixels, Width * 4, 0);
         }
 
-        readonly double[] u = new double[Width * Height], v = new double[Width * Height];
-        void Twist(double cx, double cy, double radius, double spin)
+        struct Current { public double X, Y, Radius, Inv, Spin; }
+        readonly Current[] currents = new Current[7];
+        int Dye(double a, double b, double drift, double tide)
         {
-            double inv = 1 / (radius * radius);
-            for (int k = 0; k < u.Length; ++k)
-            {
-                double du = u[k] - cx;
-                if (du < -radius || du > radius) continue;
-                double dv = (v[k] - cy) * 1.55;
-                double weight = 1 - (du * du + dv * dv) * inv;
-                if (weight <= 0) continue;
-                double angle = spin * weight * weight * weight;
-                double c = Math.Cos(angle), s = Math.Sin(angle);
-                u[k] = cx + du * c - dv * s;
-                v[k] = cy + (du * s + dv * c) / 1.55;
-            }
+            double stream = b + .19 * Math.Sin(2.34 * a + 2.1 * b - drift)
+                + .076 * Math.Sin(4.6 * a - 3 * b + tide);
+            double hue = .88 + .122 * a + .39 * stream - offset + .049 * Math.Sin(3.3 * a + 7 * stream + tide);
+            int rgb = palette[(int)((hue - Math.Floor(hue)) * 1024) & 1023];
+            // A narrow highlight follows the folds of the dye, not the screen edges.
+            double light = .5 + .5 * Math.Cos(13 * stream + 1.7 * a - drift);
+            double shine = light * light * light * .36;
+            double gain = (.79 + .21 * light) * (1 - shine);
+            int r = (int)((rgb >> 16) * gain + 255 * shine);
+            int g = (int)(((rgb >> 8) & 255) * gain + 255 * shine);
+            int blue = (int)((rgb & 255) * gain + 255 * shine);
+            return (r << 16) | (g << 8) | blue;
         }
     }
 }

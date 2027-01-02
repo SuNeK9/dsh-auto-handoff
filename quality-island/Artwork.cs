@@ -40,12 +40,44 @@ namespace QualityIsland
         {
             dc.DrawText(t, new Point(x - t.Width / 2, y - t.Height / 2));
         }
+        // Retain glyph runs, not bitmaps. WPF still rasterizes them at the actual
+        // scale/DPI; scrolling and opacity remain independent per digit.
+        internal sealed class Run
+        {
+            readonly FormattedText text;
+            DrawingGroup ink;
+            double lastX = double.NaN, lastY;
+            internal double Width { get { return text.Width; } }
+            internal Run(string value, double size, Brush brush, bool chinese = false)
+            {
+                text = Text(value, size, brush, chinese);
+            }
+            internal void Draw(DrawingContext dc, double x, double y)
+            {
+                // Moving glyphs must keep their absolute origins: translating a
+                // pre-shaped run can round its antialiased edges differently.
+                if (x != lastX || y != lastY)
+                {
+                    lastX = x; lastY = y; ink = null;
+                    Center(dc, text, x, y);
+                    return;
+                }
+                if (ink == null)
+                {
+                    ink = new DrawingGroup();
+                    using (var cache = ink.Open()) Center(cache, text, x, y);
+                    ink.Freeze();
+                }
+                dc.DrawDrawing(ink);
+            }
+        }
+        internal static void Center(DrawingContext dc, Run run, double x, double y) { run.Draw(dc, x, y); }
         internal static double Limit(double x) { return Math.Min(1, Math.Max(0, x)); }
         internal static double Smooth(double x) { x = Limit(x); return x * x * (3 - 2 * x); }
 
         internal const double FaceWidth = 892, FooterLeft = 140, FooterWidth = FaceWidth - FooterLeft - 60;
         internal static readonly double[] Columns = { 230, 378, 502, 646, 802 };
-        static readonly string[] Titles = { "合格 / 已判", "未通过", "判定中", "并发 / 上限", "总消费" };
+        static readonly string[] Titles = { "合格 / 已判", "未通过", "判定中", "实时 / 最高 / 上限", "总消费" };
         internal static readonly Brush Gold = Solid("#FFD05A");
         static readonly Brush[] Tints = { Green, Coral, Blue, Violet, Gold };
         static readonly string[] Marks = {
@@ -80,10 +112,11 @@ namespace QualityIsland
     internal sealed class Roller
     {
         const string Dash = "—";
-        readonly FormattedText[] glyphs = new FormattedText[12];
+        readonly Art.Run[] glyphs = new Art.Run[12];
+        readonly Brush brush;
         readonly double size;
         readonly bool percent, currency;
-        static readonly FormattedText Dollar = Art.Text("$", 32, Art.Gold);
+        static readonly Art.Run Dollar = new Art.Run("$", 32, Art.Gold);
         string from = Dash, to = Dash;
         double start = -10, digitGap, span;
         int direction, changes;
@@ -93,8 +126,7 @@ namespace QualityIsland
             this.size = fontSize;
             this.percent = percent;
             this.currency = currency;
-            const string digits = "0123456789.—";
-            for (int i = 0; i < digits.Length; ++i) glyphs[i] = Art.Text(digits[i].ToString(), size, brush);
+            this.brush = brush;
         }
         // Keep all Int64 digits, including totals beyond the precision of a double.
         internal double SetCounter(long? value, double time)
@@ -122,7 +154,12 @@ namespace QualityIsland
             return time + span + (from == Dash ? .035 : .065);
         }
         internal bool Moving(double t) { return t - start < .53 + span; }
-        FormattedText Glyph(char c) { return c == '$' ? Dollar : glyphs[c == '—' ? 11 : c == '.' ? 10 : c - '0']; }
+        Art.Run Glyph(char c)
+        {
+            if (c == '$') return Dollar;
+            int i = c == '—' ? 11 : c == '.' ? 10 : c - '0';
+            return glyphs[i] ?? (glyphs[i] = new Art.Run(c.ToString(), size, brush));
+        }
         double Measure(string s)
         {
             double w = 0;
@@ -135,6 +172,23 @@ namespace QualityIsland
             return Moving(t) ? end + (Measure(from) - end) * (1 - Art.Smooth((t - start) / .52)) : end;
         }
         static char At(string s, int i) { return i < s.Length ? s[s.Length - i - 1] : '\0'; }
+        double CellWidth(char a, char b, double t)
+        {
+            double width = Glyph(b == '\0' ? a : b).Width;
+            if (a != b && a != '\0' && b != '\0') width += (Glyph(a).Width - width) * (1 - Art.Smooth((t - start) / .52));
+            return width;
+        }
+        // Reserve incoming and departing leading digits too. They can exceed
+        // the interpolated width while a neighbour is rolling independently.
+        internal double OccupiedWidth(double t)
+        {
+            if (t <= start) return Measure(from);
+            if (!Moving(t)) return Measure(to);
+            double width = 0;
+            for (int i = 0; i < Math.Max(from.Length, to.Length); i++)
+                width += CellWidth(At(from, i), At(to, i), t);
+            return width;
+        }
         void DrawDigit(DrawingContext dc, char c, double x, double y, double opacity)
         {
             if (c == '\0' || opacity <= .001) return;
@@ -152,8 +206,7 @@ namespace QualityIsland
             for (int i = 0; i < count; i++)
             {
                 char b = At(text, i), a = moving ? At(from, i) : b;
-                double width = Glyph(b == '\0' ? a : b).Width;
-                if (a != b && a != '\0' && b != '\0') width += (Glyph(a).Width - width) * (1 - Art.Smooth((t - start) / .52));
+                double width = CellWidth(a, b, t);
                 double x = right - width / 2;
                 if (a == b) DrawDigit(dc, b, x, y, 1);
                 else
@@ -173,10 +226,10 @@ namespace QualityIsland
     {
         static readonly Brush Mint = Art.Solid("#80E8BE");
         internal const double Width = 248;
-        static readonly FormattedText Lead = Art.Text("升至", 16, Mint, true);
-        static readonly FormattedText Middle = Art.Text("%  预计需连过", 16, Mint, true);
-        static readonly FormattedText End = Art.Text("个", 16, Mint, true);
-        static readonly FormattedText Full = Art.Text("合格率已达 100.0%", 16, Mint, true);
+        static readonly Art.Run Lead = new Art.Run("升至", 16, Mint, true);
+        static readonly Art.Run Middle = new Art.Run("%  预计需连过", 16, Mint, true);
+        static readonly Art.Run End = new Art.Run("个", 16, Mint, true);
+        static readonly Art.Run Full = new Art.Run("合格率已达 100.0%", 16, Mint, true);
         readonly Roller target = new Roller(18, Mint, true), count = new Roller(19, Art.White);
         long? needed;
 
@@ -466,9 +519,10 @@ namespace QualityIsland
         static readonly Pen Foam = Art.Line(Art.Solid("#93AAFFFF"), 1.0);
         static readonly Brush Bubbles = Art.Solid("#6DE5FFFF");
         static readonly Geometry Reflection = Geometry.Parse("M 21,26 C 27,16 44,6 58,6 C 64,6 62,8 56,9 C 42,12 30,19 21,28 Z");
-        static readonly FormattedText Caption = Art.Text("合格率", 14, Art.Solid("#EEF9FF"), true);
-        static readonly FormattedText Percent = Art.Text("%", 19, Art.White);
+        static readonly Art.Run Caption = new Art.Run("合格率", 14, Art.Solid("#EEF9FF"), true);
+        static readonly Art.Run Percent = new Art.Run("%", 19, Art.White);
         readonly Roller rate = new Roller(32, Art.White, true);
+        DrawingGroup settledText;
         double start = -10, oldLevel, level;
 
         static Brush MakeShade()
@@ -486,21 +540,26 @@ namespace QualityIsland
         {
             double target = Art.Limit((pct ?? 0) / 100.0);
             if (level != target) { oldLevel = Level(t); level = target; start = t; }
-            return rate.Set(pct, t);
+            double next = rate.Set(pct, t);
+            if (next != t) settledText = null;
+            return next;
         }
 
         // Two offset traveling waves; both flatten at exactly 0% and 100%.
-        static void Wave(DrawingContext dc, double y, double amp, double phase, Brush brush, Pen edge)
+        readonly Point[] wavePoints = new Point[63];
+        void Wave(DrawingContext dc, double y, double amp, double phase, Brush brush, Pen edge)
         {
             var path = new StreamGeometry();
             using (var g = path.Open())
             {
                 g.BeginFigure(new Point(-2, 123), true, true);
-                for (int x = -2; x <= 122; x += 2)
+                for (int i = 0; i < wavePoints.Length; i++)
                 {
+                    int x = i * 2 - 2;
                     double wave = Math.Sin(x * .057 + phase) + .22 * Math.Sin(x * .101 - phase * .68);
-                    g.LineTo(new Point(x, y + amp * wave), true, true);
+                    wavePoints[i] = new Point(x, y + amp * wave);
                 }
+                g.PolyLineTo(wavePoints, true, true);
                 g.LineTo(new Point(122, 123), false, false);
             }
             path.Freeze();
@@ -533,6 +592,20 @@ namespace QualityIsland
             dc.Pop();
             dc.DrawEllipse(null, Rim, Center, R - .75, R - .75);
             dc.Pop();
+            if (rate.Moving(t)) DrawText(dc, t);
+            else
+            {
+                if (settledText == null)
+                {
+                    settledText = new DrawingGroup();
+                    using (var text = settledText.Open()) DrawText(text, t);
+                    settledText.Freeze();
+                }
+                dc.DrawDrawing(settledText);
+            }
+        }
+        void DrawText(DrawingContext dc, double t)
+        {
             double w = rate.Width(t) + Percent.Width + 1.5;
             double scale = Math.Min(1, 101 * GlassScale / w);
             const double lift = 5;

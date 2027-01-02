@@ -1,6 +1,5 @@
 using System;
 using System.Diagnostics;
-using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -40,10 +39,13 @@ namespace QualityIsland
         readonly Roller[] numbers = {
             new Roller(36, Art.White), new Roller(25, Art.Secondary), new Roller(36, Art.White),
             new Roller(36, Art.White), new Roller(36, Art.White), new Roller(25, Art.Secondary),
-            new Roller(36, Art.White, currency: true)
+            new Roller(36, Art.White, currency: true), new Roller(30, Art.White)
         };
-        static readonly FormattedText Slash = Art.Text("/", 23, Art.Solid("#707179"));
+        static readonly Art.Run Slash = new Art.Run("/", 23, Art.Solid("#707179"));
         static readonly Brush FooterInk = Art.Solid("#D4DBE6");
+        Art.Run stampText, previousStamp, hintText;
+        string hintAction;
+        int hintSeconds;
         readonly Layer water, values, footer;
         readonly TierDisplay tier = new TierDisplay { Width = W, Height = H };
         readonly Stopwatch clock = Stopwatch.StartNew();
@@ -52,7 +54,7 @@ namespace QualityIsland
         double Now { get { return clock.Elapsed.TotalSeconds; } }
         double openness, from, motionStart = -5, lastTick;
         bool expanded, pinned, over, skipHover, menuOpen, rolling, changingTime;
-        string synced, oldSynced;
+        string synced;
         double lastGood = -1, statusStart = -5;
         bool failed;
 
@@ -102,15 +104,24 @@ namespace QualityIsland
         {
             SetLeft(element, x); SetTop(element, y); parent.Children.Add(element);
         }
-        void CenterRatio(DrawingContext dc, int i, double x, double time)
+        void CenterRatio(DrawingContext dc, int i, double x, double time, Roller middle = null)
         {
             var a = numbers[i]; var b = numbers[i + 1];
-            double total = a.Width(time) + 26 + b.Width(time);
-            double scale = Math.Min(1, 146 / total);
+            double left = middle == null ? a.Width(time) : a.OccupiedWidth(time);
+            double right = middle == null ? b.Width(time) : b.OccupiedWidth(time);
+            double gap = middle == null ? 26 : 23;
+            double total = left + gap + right + (middle == null ? 0 : middle.OccupiedWidth(time) + gap);
+            double scale = Math.Min(1, (middle == null ? 146 : 148) / total);
             dc.PushTransform(new ScaleTransform(scale, scale, x, 89));
-            double cut = x - total / 2 + a.Width(time);
+            double cut = x - total / 2 + left;
             a.Draw(dc, cut, 88, time);
-            Art.Center(dc, Slash, cut + 13, 92);
+            Art.Center(dc, Slash, cut + gap / 2, 92);
+            if (middle != null)
+            {
+                double end = x + total / 2 - right;
+                middle.Draw(dc, end - gap, 90, time);
+                Art.Center(dc, Slash, end - gap / 2, 92);
+            }
             b.Draw(dc, x + total / 2, 92, time);
             dc.Pop();
         }
@@ -131,7 +142,7 @@ namespace QualityIsland
             CenterRatio(dc, 0, Art.Columns[0], t);
             CenterNumber(dc, numbers[2], Art.Columns[1], 106, t);
             CenterNumber(dc, numbers[3], Art.Columns[2], 106, t);
-            CenterRatio(dc, 4, Art.Columns[3], t);
+            CenterRatio(dc, 4, Art.Columns[3], t, numbers[7]);
             CenterNumber(dc, numbers[6], Art.Columns[4], 130, t);
         }
 
@@ -148,9 +159,13 @@ namespace QualityIsland
             }
             else
             {
-                const double clockSize = 22;
-                var stamp = Art.Text(synced, clockSize, Art.White);
-                var hint = Art.Text("· 质量 " + Seconds + (Dual ? "s/号 · " : "s · ") + (HasBusyFeed ? "并发 1s · " : "") + action, 16, FooterInk, true);
+                var stamp = stampText;
+                if (hintAction != action || hintSeconds != Seconds)
+                {
+                    hintAction = action; hintSeconds = Seconds;
+                    hintText = new Art.Run("· 质量 " + Seconds + (Dual ? "s/号 · " : "s · ") + (HasBusyFeed ? "并发 1s · " : "") + action, 16, FooterInk, true);
+                }
+                var hint = hintText;
                 // Reserve the forecast slot so the clock stays still as the digits roll.
                 double slot = forecast.Available ? PassForecast.Width + 12 : 0;
                 const double dot = 8, gap = 9;
@@ -162,10 +177,10 @@ namespace QualityIsland
                 dc.DrawEllipse(Art.Green, null, new Point(left + dot / 2, 14.5), dot / 2, dot / 2);
                 double x = left + dot + gap + stamp.Width / 2;
                 double p = Art.Smooth((Now - statusStart) / .32);
-                if (p < 1 && oldSynced != null)
+                if (p < 1 && previousStamp != null)
                 {
                     dc.PushOpacity(1 - p);
-                    Art.Center(dc, Art.Text(oldSynced, clockSize, Art.White), x, 14 - 5 * p);
+                    Art.Center(dc, previousStamp, x, 14 - 5 * p);
                     dc.Pop();
                 }
                 dc.PushOpacity(p);
@@ -185,7 +200,10 @@ namespace QualityIsland
             changingTime = true;
             DateTimeOffset stamp;
             if (!DateTimeOffset.TryParse(sample.synced_at, out stamp)) stamp = DateTimeOffset.Now;
-            oldSynced = synced; synced = stamp.ToLocalTime().ToString("HH:mm:ss");
+            previousStamp = stampText;
+            string time = stamp.ToLocalTime().ToString("HH:mm:ss");
+            if (time != synced) stampText = new Art.Run(time, 22, Art.White);
+            synced = time;
             tier.Set(sample.quality_tier, t);
             double next = ball.Set(sample.pass_rate_pct, t);
             // Offset the forecast row slightly without delaying the main counters.
@@ -195,13 +213,19 @@ namespace QualityIsland
             next = numbers[2].Set(sample.failed, next);
             next = numbers[3].Set(sample.in_progress, next);
             numbers[5].Set(sample.concurrency_max, next);
-            rolling = numbers.Any(n => n.Moving(t));
+            rolling = NumbersMoving(t);
             if (expanded) Wake();
         }
 
         public void UpdateBusy(int? count) { UpdateCounter(numbers[4], count); }
+        public void UpdateSessions(int? count) { UpdateCounter(numbers[7], count); }
         public void UpdateUsage(long? totalUsd) { UpdateCounter(numbers[6], totalUsd > 0 ? totalUsd : null); }
 
+        bool NumbersMoving(double t)
+        {
+            foreach (var number in numbers) if (number.Moving(t)) return true;
+            return false;
+        }
         void UpdateCounter(Roller counter, long? value)
         {
             double t = Now;
@@ -259,7 +283,7 @@ namespace QualityIsland
             if (rolling)
             {
                 values.InvalidateVisual();
-                rolling = numbers.Any(n => n.Moving(t));
+                rolling = NumbersMoving(t);
             }
             if (t - lastGood > Seconds + 9 && !failed) { failed = true; footer.InvalidateVisual(); }
             if (changingTime)

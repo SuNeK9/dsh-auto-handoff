@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -33,10 +33,21 @@ export function combineAccounts(summaries, tiers) {
   };
 }
 
-export async function readQuality(page, source, account, refreshTiers, origin) {
-  const file = resolve(folder, account.authFile);
+// Only reparse the configured account file after it changes.
+const tokens = new Map();
+async function accountToken(file) {
+  const { mtimeMs, size } = await stat(file);
+  const saved = tokens.get(file);
+  if (saved?.mtimeMs === mtimeMs && saved.size === size) return saved.token;
   const { ls } = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
   if (!ls?.auth_token) throw new Error('Account data unavailable');
+  tokens.set(file, { mtimeMs, size, token: ls.auth_token });
+  return ls.auth_token;
+}
+
+export async function readQuality(page, source, account, refreshTiers, origin) {
+  const file = resolve(folder, account.authFile);
+  const token = await accountToken(file);
   return page.evaluate(async ({ token, qualityPath, statusPath, model, origin }) => {
     async function quality(t) {
       const url = new URL(qualityPath, origin);
@@ -62,6 +73,6 @@ export async function readQuality(page, source, account, refreshTiers, origin) {
       quality(token), statusPath ? readTiers().catch(() => null) : null,
     ]);
     return { summary, tiers };
-  }, { token: ls.auth_token, origin, qualityPath: source.qualityPath,
+  }, { token, origin, qualityPath: source.qualityPath,
     statusPath: refreshTiers ? source.statusPath : null, model: source.model });
 }

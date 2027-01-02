@@ -10,8 +10,11 @@ namespace QualityIsland
 {
     internal sealed class AccountSettings
     {
-        public object[] accounts { get; set; }
+        public sealed class Account { public string name { get; set; } }
+        public Account[] accounts { get; set; }
         public string[] providerIds { get; set; }
+        public string usageUrl { get; set; }
+        public string providersFile { get; set; }
         internal static AccountSettings Load()
         {
             string file = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "accounts.json");
