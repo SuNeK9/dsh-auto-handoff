@@ -5,10 +5,10 @@
 **[下载质量灵动岛（Windows）](<downloads/质量灵动岛.zip?raw=true>)** · 鼠标移到屏幕顶部，查看合格率、档位、近一小时降智率、并发和总消费。支持单号和双号合计，双号默认每隔 2.5 秒交替刷新。右键打开设置，用滚轮调节大小、收起延时和刷新间隔。[配置与使用](<quality-island/>)
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/main/assets/quality-island.png?v=dual-hd-2" width="932" alt="质量灵动岛固定展开：S+S 双号合计、合格率、降智率、五栏数据和美元总消费">
+  <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/44df9acd20a2aeb65098d78953b9bb0dcd36cd93/assets/quality-island.png" width="932" alt="质量灵动岛固定展开：S+S 双号合计、合格率、降智率、五栏数据和美元总消费">
 </p>
 <p align="center">
-  <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/main/assets/quality-island-settings.png?v=dual-hd-2" width="326" alt="灵动岛右键设置：固定展开、四项数值滚轮、玻璃色盘、预设色块和透明度滑杆">
+  <img src="https://raw.githubusercontent.com/SuNeK9/pirten-dsh-auto-handoff/44df9acd20a2aeb65098d78953b9bb0dcd36cd93/assets/quality-island-settings.png" width="326" alt="灵动岛右键设置：固定展开、四项数值滚轮、玻璃色盘、预设色块和透明度滑杆">
 </p>
 
 **[下载完整版 1.5.10](<downloads/老Mon正式版.zip?raw=true>)** · **[下载自动续接独立版 1.5.10](<downloads/自动续接独立版.zip?raw=true>)** · [DIY 入口](<#diy-插件>) · [版本与校验清单](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases) · [完整版安装](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)
