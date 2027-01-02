@@ -1,5 +1,7 @@
 # 老Mon插件 1.5.7（完整版）
 
+**[下载质量灵动岛（Windows）](<downloads/质量灵动岛.zip?raw=true>)** · 鼠标移到屏幕顶部，即可查看合格率、质量档位、额度进度和并发数。[使用说明](<quality-island/>)
+
 **[下载正式安装包：老Mon正式版.zip](<downloads/老Mon正式版.zip?raw=true>)** · [DIY 入口](<#diy-插件>) · [最新 Release 与校验清单](https://github.com/SuNeK9/pirten-dsh-auto-handoff/releases/latest) · [安装或原位更新](<#安装或原位更新>) · [详细说明](<docs/DETAIL.md>)
 
 ## DIY 插件
