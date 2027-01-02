@@ -974,6 +974,7 @@ window.__ModuleLoader__.load({
     // 只量输入区的控件和已亮起的会话行。位置、颜色变化时重算，呼吸和移动交给合成动画。
     const reflectionMaps = new Map(), litRows = new Set();
     function refreshReflections() { for (const map of reflectionMaps.values()) map.schedule(); }
+    function reflectList() { for (const map of reflectionMaps.values()) map.rowsChanged(); }
     function lightBox(node, css) {
       const r = node.getBoundingClientRect();
       if (!r.width || !r.height || r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) return;
@@ -1228,16 +1229,24 @@ window.__ModuleLoader__.load({
         changes.observe(node, { attributes: true, attributeFilter: ['class','style','data-theme','data-color-scheme'] });
       }
       const events = ['pointerover','pointerout','pointerdown','pointerup','focusin','focusout','transitionend'];
+      // 列表滚动不改变输入区布局。滚动期间行灯照常更新，停稳后再量控件、计算反光和校时。
+      let rowTimer;
+      function rowsChanged() { if (rowTimer == null) schedule(); }
       function onScroll({ target }) {
-        if (target.contains(root) || root.contains(target)) return schedule();
-        for (const row of litRows) if (target.contains(row)) return schedule();
+        if (target === window || target.contains(root) || root.contains(target)) return schedule();
+        for (const row of litRows) if (target.contains(row)) {
+          clearTimeout(rowTimer);
+          rowTimer = setTimeout(() => { rowTimer = undefined; schedule(); }, 80);
+          break;
+        }
       }
       const unbind = onEvents([root, events, schedule, true], [window, ['resize'], schedule], [document, ['visibilitychange'], schedule],
-        [document, ['scroll'], onScroll, true], [forced, ['change'], schedule]);
-      const entry = { count: 0, schedule, remove() {
+        [window, ['scroll'], onScroll, true], [forced, ['change'], schedule]);
+      const entry = { count: 0, schedule, rowsChanged, remove() {
         if (reflectionMaps.get(root) !== entry || !reflectionMaps.delete(root)) return;
         changes.disconnect(); resize.disconnect();
         unbind();
+        clearTimeout(rowTimer);
         clearTimeout(settleTimer);
         if (pending != null) cancelAnimationFrame(pending);
         for (const map of maps.values()) map.remove();
@@ -3762,7 +3771,7 @@ window.__ModuleLoader__.load({
       const outside = event => { if (!event.composedPath().includes(node)) close(); };
       for (const type of ['pointerdown', 'click', 'focusin']) document.addEventListener(type, outside, capture);
       const anchor = row.getBoundingClientRect();
-      document.addEventListener('scroll', event => {
+      window.addEventListener('scroll', event => {
         const next = row.getBoundingClientRect();
         if (anchor.top !== next.top || anchor.left !== next.left) outside(event);
       }, capture);
@@ -4115,6 +4124,42 @@ window.__ModuleLoader__.load({
     function sessionLights(sessions, modules) {
       const list = sessions?.list, rows = new Map(), names = new Map();
       const reads = new Set(), waiting = new Set();
+      // 多个冷子项逐条补齐时，不让每个结果都把后面所有行往上推一次。
+      // 只合并这批首次拿到步数的沉底动作；已有数据、运行状态和灯色始终实时更新。
+      const orderReaders = new Set();
+      let batch, batchTimer, pending;
+      function subscribeOrder(fn) { orderReaders.add(fn); return () => orderReaders.delete(fn); }
+      function orderBatch() { return batch; }
+      function publishOrder(next) {
+        clearTimeout(batchTimer);
+        batch = next;
+        pending = next?.size;
+        invalidatePanel();
+        for (const fn of orderReaders) fn();
+      }
+      function settleOrder(snapshot) {
+        let left = 0;
+        for (const id of batch) {
+          if (rows.has(id) && activityOf(snapshot, id)?.ownSteps == null &&
+              (reads.has(id) || waiting.has(id) || snapshot.projectionsBySession?.[id]?.state === 'loading')) left++;
+        }
+        if (!left) return publishOrder();
+        // 从实际收到结果开始计时，不把首次挂载或首条投影的等待时间算进合并窗口。
+        if (left === pending) return;
+        pending = left;
+        clearTimeout(batchTimer);
+        batchTimer = setTimeout(() => publishOrder(), 150);
+      }
+      function stageOrder(first) {
+        if (batch || !list || first.length < 2) return;
+        const state = list.getSnapshot(), ids = new Set();
+        for (const { id } of first) {
+          if ((reads.has(id) || waiting.has(id) || state.projectionsBySession?.[id]?.state === 'loading') &&
+              activityOf(state, id)?.ownSteps == null) ids.add(id);
+        }
+        if (ids.size < 2) return;
+        publishOrder(ids);
+      }
       // 只刷新前端时，旧后台的 monActivity 没有本段字段。复用当前会话按钮已取得的
       // 真实进度，按会话记住本段起点；不为其他行发 status，也不借用父会话的计数。
       const bases = new Map(), readers = new Set();
@@ -4141,7 +4186,8 @@ window.__ModuleLoader__.load({
         const next = modules.getSnapshot(), mode = usesSegments(modules);
         const changed = next.minimumSteps !== rule.minimumSteps || (next.minimumTurns ?? 1) !== (rule.minimumTurns ?? 1);
         rule = next;
-        if (changed || mode !== segmented) schedule();
+        if (changed) invalidatePanel();
+        else if (mode !== segmented) schedule();
         segmented = mode;
         if (!changed) return;
         checking?.abort();
@@ -4301,12 +4347,10 @@ window.__ModuleLoader__.load({
       }
       function refresh() {
         scheduled = false;
-        if (closed || (!rows.size && !panel.size)) return;
+        if (closed || (!rows.size && !panel.size && !batch)) return;
         const snapshot = list?.getSnapshot();
-        for (const row of panel) {
-          const done = finishedChild(snapshot, row.dataset.activityRow, rule.minimumSteps ?? defaultSteps, rule.minimumTurns ?? 1, false);
-          if (row.hasAttribute('data-mon-qualified') !== done) row.toggleAttribute('data-mon-qualified', done);
-        }
+        if (batch) settleOrder(snapshot);
+        if (panelDirty) qualifyPanel(snapshot);
         waiting.clear();
         for (const [id, record] of rows) {
           const next = check(snapshot, id, record);
@@ -4331,32 +4375,50 @@ window.__ModuleLoader__.load({
         schedule();
       }
       // 0.4 的活动面板会按状态、时间再次排序。只分隔已达标的 done 行，保持宿主组内次序。
-      let panel = new Set();
+      let panel = new Set(), panelDirty = false;
+      function invalidatePanel() { panelDirty = true; schedule(); }
+      function qualifyPanel(snapshot) {
+        panelDirty = false;
+        for (const row of panel) {
+          const id = row.dataset.activityRow;
+          const done = !batch?.has(id) && finishedChild(snapshot, id, rule.minimumSteps ?? defaultSteps, rule.minimumTurns ?? 1, false);
+          if (row.hasAttribute('data-mon-qualified') !== done) row.toggleAttribute('data-mon-qualified', done);
+        }
+      }
       function orderPanel(next) {
         if (!next.size && !panel.size) return;
         for (const row of panel) if (!next.has(row)) row.removeAttribute('data-mon-qualified');
         panel = next;
-        if (panel.size && list) connect();
+        if (panel.size && list) { connect(); qualifyPanel(list.getSnapshot()); }
         else if (!rows.size) disconnect();
       }
       function connect() {
-        schedule();
         if (unsubscribe) return;
-        const off = list.subscribe?.(schedule), unbind = onReturn(retry);
+        const off = list.subscribe?.(invalidatePanel), unbind = onReturn(retry);
         unsubscribe = () => { off?.(); unbind(); };
       }
       function watch(id, notify, sidebar = false, child = false) {
         if (closed || !id || !list) return () => {};
         connect();
         let record = rows.get(id);
-        if (!record) rows.set(id, record = { child, listeners: new Set(), views: new Set() });
+        if (!record) {
+          rows.set(id, record = { child, listeners: new Set(), views: new Set() });
+          if (child) {
+            record.value = check(list.getSnapshot(), id, record);
+            if (waiting.has(id)) pump();
+          }
+        }
+        if (!child) schedule();
         const group = sidebar ? record.views : record.listeners;
         group.add(notify);
         if (record.value !== undefined) notify(sidebar && record.shortfall ? 'shortfall' : record.value);
         return () => {
           group.delete(notify);
           if (!record.views.size) forget(id, record);
-          if (!record.listeners.size && !record.views.size) rows.delete(id);
+          if (!record.listeners.size && !record.views.size) {
+            rows.delete(id);
+            if (batch?.has(id)) schedule();
+          }
           if (!rows.size && !panel.size) disconnect();
         };
       }
@@ -4370,8 +4432,11 @@ window.__ModuleLoader__.load({
         checks.clear();
         waiting.clear();
       }
-      return { watch, orderPanel, remember, segment, subscribeSegments, close() {
+      return { watch, orderPanel, stageOrder, subscribeOrder, orderBatch, remember, segment, subscribeSegments, close() {
         closed = true;
+        clearTimeout(batchTimer);
+        batch = undefined;
+        orderReaders.clear();
         bases.clear();
         readers.clear();
         stopRule();
@@ -4384,7 +4449,13 @@ window.__ModuleLoader__.load({
 
     // 不占用宿主的 ::before/::after（拖放提示），不重写选中底色、焦点轮廓或左右缩进。
     const rowStyle = `
+      /* 桌面目录带侧开按钮的行：按钮 28px 加上下边距共 36px，外层另有 12px 内边距。
+         只跳过屏外行的内部布局，保留整棵树、分支和原生键盘导航；新版标题可折行，不预估高度。 */
+      [role=tree][class*="_menuBody"] [role=treeitem][aria-level]:has([class*="_sidebarButton"]) {
+        content-visibility:auto; contain-intrinsic-block-size:auto 36px; }
       [data-session-panel-activities="subagents"] ul:has(> li[data-activity-item]) { reading-flow:flex-visual; }
+      /* 让每行操作按钮的层级在本行内结算，避免滚动时跨整张活动列表重算合成顺序。 */
+      [data-session-panel-activities="subagents"] li[data-activity-item] { isolation:isolate; }
       [data-session-panel-activities="subagents"] li[data-activity-item]:has([data-activity-status=done][data-mon-qualified]) { order:1; }
       :where([role=treeitem], [data-row-key], [data-session-id]):where(:has(> .mon-row-light)) { position:relative; }
       .mon-row-light, .mon-row-light * { pointer-events:none !important; user-select:none; }
@@ -4427,6 +4498,7 @@ window.__ModuleLoader__.load({
       .mon-row-bits { display:none; position:absolute; z-index:1; inset:2px 5px auto; height:5px; overflow:clip;
         mask-image:linear-gradient(#000e 10%,transparent); }
       .mon-row-light[data-tone=red] > .mon-row-bits { display:block; }
+      [data-mon-scrolling] .mon-row-light[data-child] :is(.mon-row-track,.mon-row-bits) { display:none; }
       .mon-row-bits::before { content:''; position:absolute; inset:-10px 0 0;
         background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='10'%3E%3Cpath fill='%23ff3151' d='M0 0h2v2H0zM5 7h1v1H5zM10 4h1v1h-1zM14 1h2v2h-2zM17 4h1v1h-1zM23 7h2v2h-2zM29 3h1v1h-1zM34 1h1v1h-1zM37 6h1v1h-1zM41 2h2v2h-2zM50 6h1v1h-1zM54 4h1v1h-1zM61 1h1v1h-1zM68 5h2v2h-2zM72 2h1v1h-1zM76 7h1v1h-1z'/%3E%3C/svg%3E");
         animation:mon-row-bits 1.55s linear infinite; }
@@ -4500,9 +4572,10 @@ window.__ModuleLoader__.load({
         }
       }
       layer.addEventListener('animationstart', event => {
-        if (event.animationName === 'mon-row-pulse' || event.animationName === 'mon-row-shortfall') align();
+        if (event.animationName === 'mon-row-trail' || event.animationName === 'mon-row-shortfall' ||
+            (event.animationName === 'mon-row-pulse' && layer.closest('[data-mon-scrolling]'))) align();
       });
-      queueMicrotask(() => { if (layer.isConnected) align(); });
+      queueMicrotask(() => { if (layer.isConnected && layer.dataset.tone !== 'green') align(); });
       return layer;
     }
 
@@ -4687,6 +4760,8 @@ window.__ModuleLoader__.load({
     // 用真实滚动位置驱动可见行、悬停卡及搜索分页，不移动行的 transform。
     function bindListScroll(root) {
       const area = root.matches('[data-sidebar-list-area]');
+      const dropdown = root.matches('[role=tree][class*="_menuBody"]') && !!root.querySelector('template[data-mon-child]');
+      const children = dropdown || root.matches('[data-session-panel-activities="subagents"]') || !!root.closest('[data-subagent-panel]');
       let outer; // 侧栏折叠时宿主会保留列表节点，只移除外层滚动标记。
       const list = root.matches('[data-session-panel-activities]') ? root.closest('[data-session-panel]') || root : root;
       const limit = node => Math.max(0, node.scrollHeight - node.clientHeight);
@@ -4702,8 +4777,10 @@ window.__ModuleLoader__.load({
         const top = position();
         // 拖动滚动条、键盘定位、宿主切换会话等外部滚动优先。
         if (!root.isConnected || Math.abs(top - move.expected) > 1) return stop();
-        const duration = motion.getSnapshot() ? 120 : 210;
-        move.progress += Math.min(40, Math.max(0, now - move.last)) / duration;
+        // 连续输入时缩短子目录追赶时间，避免触控板每帧都重新起步、停手后还要等一整段动画。
+        const duration = (motion.getSnapshot() ? 120 : 210) * (move.stream ? .45 : 1);
+        const elapsed = now - move.last;
+        move.progress += (children ? Math.max(4, elapsed) : Math.min(40, Math.max(0, elapsed))) / duration;
         move.last = now;
         const t = Math.min(1, move.progress);
         const next = move.to - (move.to - move.from) * (1 - t) ** 2;
@@ -4737,13 +4814,27 @@ window.__ModuleLoader__.load({
         if (to === top) return stop();
         event.preventDefault();
         if (continuing && to === move.to) return;
-        move = { from: top, to, expected: top, progress: 0, last: move?.last ?? performance.now() };
+        move = { from: top, to, expected: top, progress: 0, last: move?.last ?? performance.now(), stream: children && continuing };
         frame ??= requestAnimationFrame(tick);
       }
-      // 在宿主外层冒泡处理前接管，阻止重复滚动；保留事件传播和原生拖拽。
+      // 桌面 0.2 的固定弹窗在 document 捕获任何 scroll 时都会重新设置坐标并重绘整棵树。
+      // 仅树本身滚动时，锚点不可能随之移动。外层滚动、窗口缩放和 wheel 仍按原路径传递。
+      let idle;
+      function rest() { root.removeAttribute('data-mon-scrolling'); idle = undefined; }
+      const track = children && onEvents([window, ['scroll'], event => {
+        if (event.target !== list) return;
+        if (dropdown) event.stopPropagation();
+        if (idle == null) root.setAttribute('data-mon-scrolling', '');
+        else clearTimeout(idle);
+        idle = setTimeout(rest, 90);
+      }, { capture: true, passive: true }]);
       const unbind = onEvents([root, ['wheel'], wheel, { passive: false }],
         [root, ['pointerdown', 'keydown', 'dragstart', 'touchstart'], stop, { capture: true, passive: true }]);
-      return () => { stop(); unbind(); };
+      return () => {
+        stop(); unbind();
+        if (track) track();
+        if (idle != null) { clearTimeout(idle); rest(); }
+      };
     }
 
     const listRoots = '[data-sidebar-list-area],[role=tree],[data-session-panel-activities="subagents"],.mb-channels';
@@ -4763,11 +4854,12 @@ window.__ModuleLoader__.load({
       const targets = `${keyed},${marker},${childMarker},${activity},${listRoots}`;
       const rows = new Map(), reasons = mountRowReasons(), scrollers = new Map();
       // 仅在行或容器变化时批量读写。offsetTop 不受宿主重排过渡的 transform 影响。
+      const joined = new Set(); // 只有主列表的相邻行共享亮边，目录及活动行各有独立的父节点。
       let fitFrame, groups = new Set();
       function fit() {
         fitFrame = undefined;
         const edges = new Map();
-        for (const { row, layer } of rows.values()) if (layer) edges.set(row, { layer, top: 0, bottom: 0 });
+        for (const { row, layer } of joined) edges.set(row, { layer, top: 0, bottom: 0 });
         for (const [row, edge] of edges) {
           const prev = row.previousElementSibling, above = edges.get(prev);
           if (!above || prev.offsetParent !== row.offsetParent) continue;
@@ -4781,23 +4873,26 @@ window.__ModuleLoader__.load({
           setVar(layer, '--mon-bottom', `${bottom}px`);
         }
         reasons.place();
-        refreshReflections();
+        reflectList();
       }
       function scheduleFit() { fitFrame ??= requestAnimationFrame(fit); }
       const resize = typeof ResizeObserver === 'function' && new ResizeObserver(scheduleFit);
       function paint(item) {
         const { row, tone } = item;
         if (!tone || (tone === 'green' && !glowStores.sidebar.getSnapshot())) {
-          if (item.layer) scheduleFit();
-          if (litRows.delete(item.layer)) refreshReflections();
+          if (joined.delete(item)) scheduleFit();
+          if (litRows.delete(item.layer)) reflectList();
           item.layer?.remove();
           item.layer = undefined;
           return;
         }
         const layer = item.layer ??= rowLight(item.child);
         litRows.add(layer);
-        if (layer.dataset.tone !== tone) { layer.dataset.tone = tone; refreshReflections(); }
-        if (layer.parentNode !== row) { row.append(layer); scheduleFit(); }
+        if (layer.dataset.tone !== tone) { layer.dataset.tone = tone; reflectList(); }
+        if (layer.parentNode !== row) {
+          row.append(layer);
+          if (!item.child) { joined.add(item); scheduleFit(); }
+        }
       }
       function hide(item) {
         item.off?.();
@@ -4812,12 +4907,38 @@ window.__ModuleLoader__.load({
           reasons.update(item);
         }, !item.child, item.child);
       }
-      const visible = typeof IntersectionObserver === 'function' && new IntersectionObserver(entries => {
+      function intersect(entries) {
         for (const { target, isIntersecting } of entries) {
           const item = rows.get(target);
-          if (item) isIntersecting ? show(item) : hide(item);
+          if (item && (isIntersecting || item.off)) isIntersecting ? show(item) : hide(item);
         }
-      }, { rootMargin: '80px 0px' });
+      }
+      const visible = typeof IntersectionObserver === 'function' && new IntersectionObserver(intersect, { rootMargin: '80px 0px' });
+      const childView = visible && new IntersectionObserver(intersect, { rootMargin: '80px 0px', scrollMargin: '64px 0px' });
+      // IntersectionObserver 在首次绘制后才通知，不能等到那时才挂首屏灯。只在打开时读一批几何，
+      // 目录按 DOM 顺序到屏底即止；活动面板用 CSS 排序，需分别看前组和沉底组。
+      function firstLights(root) {
+        const panel = root.matches('[data-session-panel-activities]');
+        if (!panel && !root.querySelector(childMarker)) return;
+        const clip = (panel && root.closest('[data-session-panel]') || root).getBoundingClientRect();
+        if (!clip.width || !clip.height) return;
+        const pad = childView.scrollMargin ? 64 : 0;
+        const top = Math.max(-80, clip.top - pad), bottom = Math.min(innerHeight + 80, clip.bottom + pad);
+        const first = [], past = new Set();
+        for (const row of root.querySelectorAll(panel ? activity : '[role=treeitem][aria-level]')) {
+          const item = rows.get(row);
+          if (!item?.child) continue;
+          const group = panel && row.matches('[data-activity-status=done][data-mon-qualified]');
+          if (past.has(group)) continue;
+          const rect = row.getBoundingClientRect();
+          if (rect.top > bottom) {
+            if (!panel || past.size) break;
+            past.add(group);
+          } else if (rect.height && rect.bottom >= top) first.push(item);
+        }
+        for (const item of first) show(item);
+        signals.stageOrder(first);
+      }
       function sync() {
         const found = new Map(), children = new Set(), lists = new Set(), panel = new Set();
         // 新壳空白行没有操作插槽；旧壳没有行键时由常驻的零尺寸标记确认所属行。
@@ -4845,30 +4966,39 @@ window.__ModuleLoader__.load({
           scrollers.delete(root);
         }
         for (const root of lists) if (!scrollers.has(root)) scrollers.set(root, bindListScroll(root));
+        const opened = new Set();
         for (const [row, item] of rows) {
-          if (found.get(row) === item.id) {
+          if (found.get(row) === item.id && children.has(row) === item.child) {
             // 宿主可保留行和键、只替换内容；原订阅同色时不会再次通知。
             if (item.layer && item.layer.parentNode !== row) paint(item);
             continue;
           }
-          visible?.unobserve?.(row);
+          (item.child ? childView : visible)?.unobserve?.(row);
           hide(item);
           rows.delete(row);
         }
         if (resize) {
           const next = new Set();
-          for (const row of found.keys()) if (row.parentElement) next.add(row.parentElement);
+          for (const row of found.keys()) if (!children.has(row) && row.parentElement) next.add(row.parentElement);
           for (const group of groups) if (!next.has(group)) resize.unobserve(group);
           for (const group of next) if (!groups.has(group)) resize.observe(group);
           groups = next;
         }
-        if (found.size) scheduleFit();
+        if (joined.size) scheduleFit();
         for (const [row, id] of found) {
           if (!id || rows.has(row)) continue;
           const item = { row, id, child: children.has(row) };
           rows.set(row, item);
-          if (visible) visible.observe(row);
-          else show(item);
+          if (!visible) show(item);
+          else if (item.child) {
+            childView.observe(row);
+            const tree = row.closest('[role=tree],[data-session-panel-activities]');
+            if (tree) opened.add(tree);
+          } else visible.observe(row);
+        }
+        for (const tree of opened) {
+          const root = sessionListRoot(tree);
+          if (root) firstLights(root);
         }
       }
       const relevant = n => n.nodeType === 1 && !n.matches('.mon-light-map,.mon-row-light') &&
@@ -4892,6 +5022,7 @@ window.__ModuleLoader__.load({
         scrollers.clear();
         signals.orderPanel(new Set());
         visible?.disconnect?.();
+        childView?.disconnect?.();
         if (resize) resize.disconnect();
         stop();
         for (const item of rows.values()) hide(item);
@@ -5184,19 +5315,19 @@ window.__ModuleLoader__.load({
       childLabels.set(entry, { name, text, tagged });
       return tagged;
     }
-    function taggedCatalog(state, modern, statuses, minimum, turns) {
+    function taggedCatalog(state, modern, statuses, minimum, turns, batch) {
       const { projectionsBySession: source, byId } = state;
       if (!source) return source;
       const cached = catalogViews.get(source);
       if (cached && cached.byId === byId && cached.modern === modern && cached.statuses === statuses &&
-          cached.minimum === minimum && cached.turns === turns) return cached.view;
+          cached.minimum === minimum && cached.turns === turns && cached.batch === batch) return cached.view;
       const summaries = modern && byId, previous = cached?.view ?? source;
       let view = previous;
       for (const id of directories(source).catalogs) {
         const snapshot = source[id], front = [], bottom = [];
         for (const entry of snapshot.values.subagentCatalog) {
           if (entry.mode === 'external') { front.push(entry); continue; }
-          const done = finishedChild(state, entry.id, minimum, turns, statuses?.get(entry.id)?.running);
+          const done = !batch?.has(entry.id) && finishedChild(state, entry.id, minimum, turns, statuses?.get(entry.id)?.running);
           (done ? bottom : front).push(taggedEntry(entry, summaries));
         }
         const old = previous[id].values.subagentCatalog;
@@ -5205,17 +5336,18 @@ window.__ModuleLoader__.load({
         if (view === previous) view = { ...previous };
         view[id] = { ...snapshot, values: { ...snapshot.values, subagentCatalog } };
       }
-      catalogViews.set(source, { view, byId, modern, statuses, minimum, turns });
+      catalogViews.set(source, { view, byId, modern, statuses, minimum, turns, batch });
       return view;
     }
-    function catalogReading(Catalog, props, modules) {
+    function catalogReading(Catalog, props, modules, signals) {
+      const batch = React.useSyncExternalStore(signals.subscribeOrder, signals.orderBatch);
       const statuses = props.useSessionStatus(s => s);
       const minimumSteps = React.useSyncExternalStore(modules.subscribe, () => modules.getSnapshot().minimumSteps) ?? defaultSteps;
       const minimumTurns = React.useSyncExternalStore(modules.subscribe, () => modules.getSnapshot().minimumTurns) ?? 1;
       const useSessions = (select, ...args) => props.useSessions(state => {
         const result = select(state);
         return result === state.projectionsBySession
-          ? taggedCatalog(state, !!props.prepareCatalog, statuses, minimumSteps, minimumTurns) : result;
+          ? taggedCatalog(state, !!props.prepareCatalog, statuses, minimumSteps, minimumTurns, batch) : result;
       }, ...args);
       return h(Catalog, { ...props, useSessions });
     }
@@ -5684,7 +5816,7 @@ window.__ModuleLoader__.load({
           h(React.Fragment, null, h(Permission, props), h(ContinueButton, { key: props.sessionId,
             sessionId: props.sessionId, locked: props.locked, sessions: ctx.sessions })));
         const modules = moduleStore(ctx), signals = sessionLights(ctx.sessions, modules);
-        const catalogView = (Catalog, props) => catalogReading(Catalog, props, modules);
+        const catalogView = (Catalog, props) => catalogReading(Catalog, props, modules, signals);
         decorateSlot(ctx.slots, actions, 'subagent-catalog', 'subagent', catalogView);
         decorateSlot(ctx.slots, 'conversation.session.header.lineage', undefined, 'subagent', catalogView);
         decorateSlot(ctx.slots, 'sidebar.chat.conversation', undefined, undefined, sideChildReading);
